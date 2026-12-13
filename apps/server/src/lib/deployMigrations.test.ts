@@ -8,8 +8,9 @@ import { types as pgTypes } from 'pg';
 interface Migration { name: string; sql: string; checksums: Set<string> }
 interface History { migration_name: string; checksum: string; finished_at: string | null; rolled_back_at: string | null }
 interface Schema { tables: string[]; [key: string]: unknown }
+interface StartupClient { connect(): Promise<void>; end(): Promise<void> }
 const load = createRequire(path.join(__dirname, 'deployMigrations.test.ts'));
-const { HISTORICAL_CHECKPOINT, inspectSchema, planDeployment, readMigrations, validateSchema, deploy, databaseOptions } =
+const { HISTORICAL_CHECKPOINT, inspectSchema, planDeployment, readMigrations, validateSchema, deploy, databaseOptions, connectForMigrations } =
   load('../../scripts/deploy-migrations.cjs') as {
     HISTORICAL_CHECKPOINT: string[];
     inspectSchema: (db: PGlite) => Promise<Schema>;
@@ -18,10 +19,61 @@ const { HISTORICAL_CHECKPOINT, inspectSchema, planDeployment, readMigrations, va
     validateSchema: (schema: Schema, options?: { final?: boolean }) => void;
     deploy: (options: { db: PGlite; migrations: Migration[]; run: (args: string[]) => Promise<void>; log?: (message: string) => void }) => Promise<void>;
     databaseOptions: (url?: string) => { connectionString: string; ssl?: boolean | { rejectUnauthorized: boolean } };
+    connectForMigrations: <T extends StartupClient>(createClient: () => T, options: {
+      wait: (ms: number) => Promise<void>; warn: (message: string) => void;
+    }) => Promise<T>;
   };
 
 const migrations = readMigrations(path.resolve(__dirname, '../../prisma/migrations'));
 const executionMigration = migrations.find(migration => migration.name.endsWith('_add_execution_models'))!;
+
+describe('initial migration connection', () => {
+  const client = () => ({ connect: vi.fn(async () => {}), end: vi.fn(async () => {}) });
+  const options = () => ({ wait: vi.fn(async (_ms: number) => {}), warn: vi.fn() });
+
+  it('closes failed clients and keeps the first successful connection open without logging driver details', async () => {
+    const starting = client();
+    starting.connect.mockRejectedValueOnce(Object.assign(new Error('private connection details'), { code: '57P03' }));
+    const timeout = client();
+    timeout.connect.mockRejectedValueOnce(new Error('timeout expired'));
+    const ready = client();
+    const createClient = vi.fn(() => ready).mockReturnValueOnce(starting).mockReturnValueOnce(timeout);
+    const hooks = options();
+    await expect(connectForMigrations(createClient, hooks)).resolves.toBe(ready);
+    expect(createClient).toHaveBeenCalledTimes(3);
+    expect(starting.end).toHaveBeenCalledTimes(1);
+    expect(timeout.end).toHaveBeenCalledTimes(1);
+    expect(ready.end).not.toHaveBeenCalled();
+    expect(hooks.wait.mock.calls).toEqual([[2000], [4000]]);
+    expect(hooks.warn).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(hooks.warn.mock.calls)).not.toContain('private connection details');
+  });
+
+  it.each(['28P01', '3D000', 'CERT_HAS_EXPIRED', undefined])('fails immediately for a non-transient failure (%s)', async code => {
+    const error = Object.assign(new Error('connection rejected'), { code });
+    const failed = client();
+    failed.connect.mockRejectedValue(error);
+    const hooks = options();
+    await expect(connectForMigrations(() => failed, hooks)).rejects.toBe(error);
+    expect(failed.end).toHaveBeenCalledTimes(1);
+    expect(hooks.wait).not.toHaveBeenCalled();
+    expect(hooks.warn).not.toHaveBeenCalled();
+  });
+
+  it('stops after six failed attempts and closes the last client', async () => {
+    const error = Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' });
+    const createClient = vi.fn(() => {
+      const failed = client();
+      failed.connect.mockRejectedValue(error);
+      return failed;
+    });
+    const hooks = options();
+    await expect(connectForMigrations(createClient, hooks)).rejects.toBe(error);
+    expect(createClient).toHaveBeenCalledTimes(6);
+    expect(hooks.wait.mock.calls).toEqual([[2000], [4000], [8000], [16000], [30000]]);
+    for (const { value } of createClient.mock.results) expect(value.end).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('production migration preflight against PostgreSQL', () => {
   let db: PGlite;
@@ -71,6 +123,13 @@ describe('production migration preflight against PostgreSQL', () => {
     expect(run.mock.calls).toEqual([[['deploy']]]);
     validateSchema(await inspectSchema(db), { final: true });
     expect((await db.query('SELECT * FROM execution_workers')).rows).toEqual([]);
+  });
+
+  it('propagates a connection error during deployment without repeating Prisma commands', async () => {
+    const error = Object.assign(new Error('connection lost during migration'), { code: 'ECONNRESET' });
+    const run = vi.fn().mockRejectedValue(error);
+    await expect(deploy({ db, migrations, run, log: vi.fn() })).rejects.toBe(error);
+    expect(run.mock.calls).toEqual([[['deploy']]]);
   });
 
   it('returns catalog arrays in a format decoded by the production node-pg driver', async () => {

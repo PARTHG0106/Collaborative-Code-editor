@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
+const { setTimeout: delay } = require('node:timers/promises');
 
 const HISTORICAL_CHECKPOINT = [
   '20260619114543_init_auth',
@@ -295,6 +296,33 @@ function databaseOptions(raw) {
   return { connectionString: url.toString(), connectionTimeoutMillis: 15000, ...(ssl !== undefined ? { ssl } : {}) };
 }
 
+const RETRY_DELAYS_MS = [2000, 4000, 8000, 16000, 30000];
+const TRANSIENT_CONNECTION_CODES = new Set([
+  'EAI_AGAIN', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE',
+  '08001', '08006', '53300', '57P01', '57P02', '57P03',
+]);
+
+// A Space can start before PostgreSQL is ready. Retry only the initial
+// connection, never the transaction, history writes or Prisma commands.
+async function connectForMigrations(createClient, { wait = delay, warn = console.warn } = {}) {
+  for (let attempt = 0; ; attempt++) {
+    const db = createClient();
+    try {
+      await db.connect();
+      return db;
+    } catch (error) {
+      await db.end().catch(() => {});
+      // pg reports its own connection timeout and early disconnect without a code.
+      const transient = TRANSIENT_CONNECTION_CODES.has(error.code) || (!error.code &&
+        (error.message === 'timeout expired' || error.message === 'Connection terminated unexpectedly'));
+      const waitMs = RETRY_DELAYS_MS[attempt];
+      if (!transient || waitMs === undefined) throw error;
+      warn(`Database unavailable before migrations. Retrying in ${waitMs / 1000}s (${attempt + 1}/${RETRY_DELAYS_MS.length}).`);
+      await wait(waitMs);
+    }
+  }
+}
+
 function runPrisma(args, { cwd, databaseUrl }) {
   const cli = require.resolve('prisma/build/index.js');
   return new Promise((resolve, reject) => {
@@ -325,8 +353,8 @@ async function main() {
   require('dotenv').config({ path: path.resolve(cwd, '../../.env') });
   const databaseUrl = process.env.DIRECT_URL || process.env.DATABASE_URL;
   const { Client } = require('pg');
-  const db = new Client(databaseOptions(databaseUrl));
-  await db.connect();
+  const options = databaseOptions(databaseUrl);
+  const db = await connectForMigrations(() => new Client(options));
   try {
     // Serialize baseline + deploy across overlapping application restarts.
     // A transaction-scoped lock also works through transaction poolers: a
@@ -346,7 +374,7 @@ async function main() {
   } finally { await db.end(); }
 }
 
-module.exports = { HISTORICAL_CHECKPOINT, MigrationPreflightError, inspectSchema, validateSchema, readMigrations, planDeployment, databaseOptions, deploy };
+module.exports = { HISTORICAL_CHECKPOINT, MigrationPreflightError, inspectSchema, validateSchema, readMigrations, planDeployment, databaseOptions, connectForMigrations, deploy };
 if (require.main === module) {
   main().catch(error => {
     // Driver errors can contain connection details. Print only our own
