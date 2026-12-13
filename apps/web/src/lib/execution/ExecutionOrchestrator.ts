@@ -32,7 +32,7 @@ export class ExecutionOrchestrator {
   private statusListeners: Array<(target: ExecutionTarget | null, running: boolean) => void> = [];
 
   private currentTarget: ExecutionTarget | null = null;
-  private isRunning = false;
+  private activeRun?: { stopping: boolean; cancelAgent?: () => void };
 
   setAgentStatus(available: boolean, languages: string[] = []) {
     this.agentAvailable = available;
@@ -53,7 +53,6 @@ export class ExecutionOrchestrator {
 
   private emitStatus(target: ExecutionTarget | null, running: boolean) {
     this.currentTarget = target;
-    this.isRunning = running;
     this.statusListeners.forEach(cb => cb(target, running));
   }
 
@@ -80,8 +79,14 @@ export class ExecutionOrchestrator {
     // Optional overrides for agent/remote execution
     agentExecute?: (lang: string, code: string, cb: RuntimeCallbacks) => Promise<void>,
     remoteExecute?: (lang: string, code: string, cb: RuntimeCallbacks, target: ExecutionTarget) => Promise<void>,
-    targetOverride?: ExecutionTarget
+    targetOverride?: ExecutionTarget,
+    cancelAgent?: () => void
   ) {
+    if (this.activeRun) {
+      callbacks.onStderr('An execution is already active. Wait for it to finish.\r\n');
+      callbacks.onExit(1);
+      return;
+    }
     const language = getLangFromFilename(filename);
     if (!language) {
       callbacks.onStderr(`Unsupported file type: ${filename}\r\n`);
@@ -90,6 +95,8 @@ export class ExecutionOrchestrator {
     }
 
     const target = targetOverride || this.selectTarget(language);
+    const run = { stopping: false, cancelAgent };
+    this.activeRun = run;
     this.emitStatus(target, true);
 
     callbacks.onStdout(`\x1b[36m[${this.getTargetLabel(target)} | ${language}]\x1b[0m\r\n`);
@@ -99,6 +106,7 @@ export class ExecutionOrchestrator {
     if (!analysis.safe) {
       callbacks.onStderr(`\x1b[31m[Security Block] Execution aborted:\x1b[0m\r\n`);
       analysis.blocked.forEach(msg => callbacks.onStderr(`- ${msg}\r\n`));
+      this.activeRun = undefined;
       this.emitStatus(null, false);
       callbacks.onExit(1);
       return;
@@ -109,10 +117,14 @@ export class ExecutionOrchestrator {
     }
 
     const wrappedCallbacks: RuntimeCallbacks = {
-      ...callbacks,
-      onExit: (code) => {
+      onStdout: data => { if (this.activeRun === run) callbacks.onStdout(data); },
+      onStderr: data => { if (this.activeRun === run) callbacks.onStderr(data); },
+      onRequestInput: () => { if (this.activeRun === run && !run.stopping) callbacks.onRequestInput?.(); },
+      onExit: (...args) => {
+        if (this.activeRun !== run) return;
+        this.activeRun = undefined;
         this.emitStatus(null, false);
-        callbacks.onExit(code);
+        callbacks.onExit(...args);
       },
     };
 
@@ -140,13 +152,13 @@ export class ExecutionOrchestrator {
           break;
       }
     } catch (err: any) {
-      this.emitStatus(null, false);
-      callbacks.onStderr(`Execution error: ${err.message}\r\n`);
-      callbacks.onExit(1);
+      wrappedCallbacks.onStderr(`Execution error: ${err.message}\r\n`);
+      wrappedCallbacks.onExit(1);
     }
   }
 
   sendInput(text: string) {
+    if (!this.activeRun || this.activeRun.stopping) return;
     if (this.currentTarget === 'browser') {
       this.browserExecutor.sendInput(text);
     } else if (this.currentTarget === 'local-agent' && this.agentSendInput) {
@@ -157,10 +169,20 @@ export class ExecutionOrchestrator {
   }
 
   cancel() {
-    this.browserExecutor.terminate();
+    const run = this.activeRun;
+    if (!run || run.stopping) return;
+    if (this.currentTarget === 'local-agent') {
+      if (run.cancelAgent) {
+        run.stopping = true;
+        run.cancelAgent();
+      }
+      return;
+    }
+    this.activeRun = undefined;
+    if (this.currentTarget === 'browser') this.browserExecutor.terminate();
     this.emitStatus(null, false);
   }
 
   getCurrentTarget() { return this.currentTarget; }
-  getIsRunning() { return this.isRunning; }
+  getIsRunning() { return !!this.activeRun; }
 }

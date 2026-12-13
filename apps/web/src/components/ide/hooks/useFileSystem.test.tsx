@@ -117,6 +117,17 @@ describe('useFileSystem collaboration', () => {
     expect(result.current.files).toEqual([{ ...item('edit'), name: 'renamed.txt', content: 'my unsent draft' }]);
   });
 
+  it('never retries an encoded upload as text when the API is still updating', async () => {
+    const { result } = renderHook(() => useFileSystem('workspace-a'));
+    apiClient.post.mockRejectedValueOnce({ response: { status: 404 } });
+    await expect(result.current.createFile('model.onnx', 'FILE', null, 'AAEC/w==', 'binary-base64'))
+      .rejects.toThrow('Retry after the update');
+    expect(apiClient.post).toHaveBeenCalledTimes(1);
+    expect(apiClient.post).toHaveBeenCalledWith('/workspaces/workspace-a/files/encoded',
+      expect.objectContaining({ contentEncoding: 'binary-base64', content: 'AAEC/w==' }));
+    expect(result.current.files).toEqual([]);
+  });
+
   it('does not duplicate a file when its broadcast is fetched before the create response arrives', async () => {
     const creating = deferred();
     apiClient.post.mockReturnValueOnce(creating.promise);

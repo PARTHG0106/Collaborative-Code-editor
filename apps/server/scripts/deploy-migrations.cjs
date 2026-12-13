@@ -235,6 +235,9 @@ function validateSchema(schema, { final = false } = {}) {
   for (const table of ['file_system_items', 'file_versions']) {
     if (final || column(table, 'content_key')) checkColumn(table, 'content_key', c('text', true));
   }
+  for (const [name, type] of [['content_encoding', 'text'], ['original_byte_length', 'int4']]) {
+    if (final || column('file_system_items', name)) checkColumn('file_system_items', name, c(type, true));
+  }
   if (final) {
     for (const [table, columns] of FINAL_INDEXES) {
       if (!hasIndex(table, columns)) failures.push(`Missing index on ${table}(${columns.join(', ')})`);

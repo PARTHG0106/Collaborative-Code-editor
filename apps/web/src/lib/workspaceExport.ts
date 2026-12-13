@@ -59,19 +59,27 @@ function fileBytes(file: FileSystemItem, content: string, byteLimit: number): Ui
   const extensionStart = name.lastIndexOf('.');
   const compatibleMimes = extensionStart > 0 ? binaryMimeTypes.get(name.slice(extensionStart + 1)) : undefined;
 
-  // Uploads use FileReader.readAsDataURL for non-text MIME types. There is no
-  // encoding field in existing records. Decode only recognized binary names
-  // with a matching MIME; keep source, text, and unknown names exactly as stored.
-  const dataHeader = compatibleMimes ? /^data:([^;,]+)(?:;[^,;]*)*;base64,/i.exec(content) : null;
+  // Old records have no encoding. Keep their conservative name/MIME check.
+  const dataHeader = file.contentEncoding == null && compatibleMimes
+    ? /^data:([^;,]+)(?:;[^,;]*)*;base64,/i.exec(content) : null;
   const mime = dataHeader?.[1]?.toLowerCase();
+  // Encoded uploads are read-only. Always use the stored bytes, even if
+  // a stale editor buffer is still in memory after a refresh.
+  let encoded = file.contentEncoding === 'binary-base64' ? file.content : undefined;
   if (dataHeader && mime && compatibleMimes && (mime === 'application/octet-stream' || compatibleMimes.includes(mime))) {
-    const encoded = content.slice(dataHeader[0].length);
+    encoded = content.slice(dataHeader[0].length);
+  }
+  if (encoded !== undefined) {
+    if (encoded === null) throw new Error(`“${file.name}” is missing its binary contents.`);
     const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
     if (encoded.length / 4 * 3 - padding > byteLimit) throw sizeError();
     if (encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
       throw new Error(`“${file.name}” contains an invalid binary upload. Upload it again before downloading.`);
     }
     const binary = atob(encoded);
+    if (file.contentEncoding === 'binary-base64' && file.originalByteLength != null && binary.length !== file.originalByteLength) {
+      throw new Error(`“${file.name}” failed its byte-length integrity check.`);
+    }
     const bytes = new Uint8Array(binary.length);
     // Index directly: TypedArray.from(string) first expands its iterator into
     // a temporary character list, which can multiply memory use for uploads.

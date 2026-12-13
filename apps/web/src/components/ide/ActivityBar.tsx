@@ -31,6 +31,9 @@ export const ActivityBar: React.FC<ActivityBarProps> = ({ active, onSelect, side
         {items.map(item => (
           <button
             key={item.id}
+            id={`activity-${item.id}`}
+            aria-controls="workspace-sidebar"
+            aria-expanded={active === item.id && sidebarVisible}
             className={`ide-activity-btn ${active === item.id && sidebarVisible ? 'active' : ''}`}
             title={item.label}
             aria-label={item.label}

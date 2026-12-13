@@ -1,5 +1,5 @@
-import React, { Suspense, lazy } from 'react';
-import { BrowserRouter, Routes, Route, useParams, useNavigate } from 'react-router-dom';
+import React, { Suspense, lazy, useEffect, useRef } from 'react';
+import { BrowserRouter, Routes, Route, Link, useLocation, useParams, useNavigate } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
 import ProtectedRoute from './components/ProtectedRoute';
@@ -29,6 +29,39 @@ const RouteFallback: React.FC = () => (
   </div>
 );
 
+const RouteTitle: React.FC = () => {
+  const { pathname } = useLocation();
+  useEffect(() => {
+    const pages: Record<string, string> = {
+      '/': 'Collaborative code editor',
+      '/login': 'Sign in',
+      '/register': 'Create an account',
+      '/verify-email': 'Verify email',
+      '/dashboard': 'Workspaces',
+    };
+    const title = pages[pathname.replace(/\/$/, '') || '/']
+      ?? (/^\/workspace\/[^/]+\/?$/.test(pathname) ? 'Workspace' : 'Page not found');
+    document.title = `${title} · SyncScript`;
+  }, [pathname]);
+  return null;
+};
+
+const NotFound: React.FC = () => {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { heading.current?.focus(); }, []);
+  return (
+    <main className="site-container site-not-found">
+      <p className="site-eyebrow">404</p>
+      <h1 ref={heading} tabIndex={-1}>Page not found</h1>
+      <p className="site-muted">This link may have changed. Return home or open your workspaces to continue.</p>
+      <div className="site-not-found-actions">
+        <Link className="site-button site-button-primary" to="/">Go home</Link>
+        <Link className="site-button" to="/dashboard">Open workspaces</Link>
+      </div>
+    </main>
+  );
+};
+
 // Wrapper to extract route params and pass to IDELayout
 const WorkspacePage: React.FC = () => {
   const { workspaceId } = useParams<{ workspaceId: string }>();
@@ -41,6 +74,7 @@ function App() {
   return (
     <ThemeProvider>
       <BrowserRouter>
+        <RouteTitle />
         <AuthProvider>
           <Routes>
             {/* IDE Route - full screen, no floating paths */}
@@ -74,6 +108,7 @@ function App() {
                             </ProtectedRoute>
                           }
                         />
+                        <Route path="*" element={<NotFound />} />
                       </Routes>
                     </Suspense>
                 </div>

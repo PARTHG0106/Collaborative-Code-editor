@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
+import { fileSource, uploadEntries } from './workspaceUpload';
 import { Unzip, unzipSync, strFromU8 } from 'fflate';
 import type { FileSystemItem } from '../components/ide/hooks/useFileSystem';
 import { createFileDownload, createWorkspaceArchive, downloadBlob, MAX_EXPORT_BYTES, MAX_EXPORT_ITEMS, workspaceArchiveName } from './workspaceExport';
@@ -23,6 +25,44 @@ afterEach(() => {
 });
 
 describe('workspace downloads', () => {
+  it.each([
+    ['model.onnx', 'application/octet-stream'],
+    ['image.png', 'image/png'],
+    ['weights', ''],
+    ['script.txt', 'text/plain'],
+  ])('keeps the SHA-256 of binary %s through upload, reload, rename and ZIP extraction', async (name, mime) => {
+    const original = Uint8Array.from([0, 1, 2, 255]);
+    const hash = (value: Uint8Array) => createHash('sha256').update(value).digest('hex');
+    const stored: FileSystemItem[] = [];
+    const source = fileSource(new File([original], name, { type: mime }));
+    const result = await uploadEntries([source], null, async (name, _type, _parent, content, contentEncoding) => {
+      const row = { ...file('upload', name, content), contentEncoding, originalByteLength: original.length };
+      stored.push(row);
+      return row;
+    });
+    expect(result.failures).toEqual([]);
+    expect(stored[0].contentEncoding).toBe('binary-base64');
+    expect(hash(await bytes(createFileDownload(stored[0])))).toBe(hash(original));
+    const reloaded = JSON.parse(JSON.stringify(stored[0])) as FileSystemItem;
+    reloaded.name = 'renamed.md';
+    expect(hash(await bytes(createFileDownload(reloaded, 'stale editor')))).toBe(hash(original));
+    const archive = await createWorkspaceArchive([reloaded], { contentOverrides: new Map([['upload', 'stale editor']]) });
+    expect(hash(unzipSync(await bytes(archive))[reloaded.name])).toBe(hash(original));
+  });
+
+  it('exports explicit text literally even with a matching legacy binary name and MIME', async () => {
+    const content = 'data:image/png;base64,AAEC/w==';
+    const row = { ...file('text', 'renamed.png', content), contentEncoding: 'text' as const };
+    expect(strFromU8(await bytes(createFileDownload(row)))).toBe(content);
+    expect(strFromU8(unzipSync(await bytes(await createWorkspaceArchive([row])))[row.name])).toBe(content);
+  });
+
+  it.each(['AA==', '!!!=', 'AAEC'])('rejects truncated or malformed stored binary %s', async content => {
+    const row = { ...file('bad', 'model', content), contentEncoding: 'binary-base64' as const, originalByteLength: 4 };
+    expect(() => createFileDownload(row)).toThrow(/byte-length|invalid binary/);
+    await expect(createWorkspaceArchive([row])).rejects.toThrow(/byte-length|invalid binary/);
+  });
+
   it('extracts nested Unicode files, empty folders, dotfiles, and a literal __proto__ filename', async () => {
     const archive = await createWorkspaceArchive([
       file('code', 'こんにちは.py', 'print("Hello 🌍")\r\n', 'nested'),

@@ -1,59 +1,62 @@
 import { RuntimeCallbacks } from '../types';
 
 export class JavaScriptRuntime {
-  private worker: Worker | null = null;
+  private active?: { worker: Worker; cancel: () => void };
 
   async execute(code: string, callbacks: RuntimeCallbacks): Promise<void> {
+    this.terminate();
     const blob = new Blob([this.buildWorkerScript(code)], { type: 'text/javascript' });
     const url = URL.createObjectURL(blob);
-    this.worker = new Worker(url);
+    let worker: Worker;
+    try {
+      worker = new Worker(url);
+    } catch (error) {
+      URL.revokeObjectURL(url);
+      callbacks.onStderr(error instanceof Error ? error.message : 'Could not start worker');
+      callbacks.onExit(1);
+      return;
+    }
 
     return new Promise<void>((resolve) => {
-      const timeout = setTimeout(() => {
-        callbacks.onStderr('\n[Execution timed out after 15 seconds]\n');
-        this.terminate();
-        callbacks.onExit(1);
+      const finish = (exitCode: number, error?: string) => {
+        if (this.active?.worker !== worker) return;
+        this.active = undefined;
+        clearTimeout(timeout);
+        worker.onmessage = worker.onerror = worker.onmessageerror = null;
+        worker.terminate();
+        URL.revokeObjectURL(url);
         resolve();
-      }, 15000);
+        if (error) callbacks.onStderr(error);
+        callbacks.onExit(exitCode);
+      };
+      const timeout = setTimeout(() => finish(1, '\n[Execution timed out after 15 seconds]\n'), 15_000);
+      this.active = { worker, cancel: () => finish(130) };
 
-      this.worker!.onmessage = (e) => {
+      worker.onmessage = (e) => {
+        if (this.active?.worker !== worker) return;
         const { type, data } = e.data;
         switch (type) {
           case 'stdout': callbacks.onStdout(data); break;
           case 'stderr': callbacks.onStderr(data); break;
           case 'request-input': callbacks.onRequestInput?.(); break;
-          case 'exit':
-            clearTimeout(timeout);
-            URL.revokeObjectURL(url);
-            callbacks.onExit(data ?? 0);
-            resolve();
-            break;
+          case 'exit': finish(data ?? 0); break;
         }
       };
 
-      this.worker!.onerror = (err) => {
-        clearTimeout(timeout);
-        URL.revokeObjectURL(url);
-        callbacks.onStderr(err.message || 'Unknown worker error');
-        callbacks.onExit(1);
-        resolve();
-      };
+      worker.onerror = (err) => finish(1, err.message || 'Unknown worker error');
+      worker.onmessageerror = () => finish(1, 'Could not read worker message');
     });
   }
 
   sendInput(text: string) {
-    this.worker?.postMessage({ type: 'stdin', data: text });
+    this.active?.worker.postMessage({ type: 'stdin', data: text });
   }
 
   terminate() {
-    this.worker?.terminate();
-    this.worker = null;
+    this.active?.cancel();
   }
 
   private buildWorkerScript(userCode: string): string {
-    // Escape backticks and backslashes in user code for safe embedding
-    const escapedCode = userCode.replace(/\\/g, '\\\\').replace(/`/g, '\\`').replace(/\$/g, '\\$');
-
     return `
       const _stdout = (msg) => postMessage({ type: 'stdout', data: String(msg) });
       const _stderr = (msg) => postMessage({ type: 'stderr', data: String(msg) });

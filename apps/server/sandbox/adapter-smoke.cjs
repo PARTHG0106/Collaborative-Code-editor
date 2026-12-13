@@ -40,7 +40,10 @@ async function shell(runtime, terminalId, command, expected) {
     { path: 'main.py', type: 'FILE', content: 'print("initial")' },
     { path: 'pkg/helper.py', type: 'FILE', content: 'value = 42' },
     { path: 'pkg/main.py', type: 'FILE', content: 'print("original-source")' },
+    { path: 'model.txt', type: 'FILE', content: 'AAEC/w==', contentEncoding: 'binary-base64' },
+    { path: 'literal.bin', type: 'FILE', content: 'AAEC/w==' },
   ], preserveExisting: true });
+  assert.match(await run(first, 'binary', 'python', 'print(open("model.txt","rb").read().hex(), open("literal.bin").read())', 'check.py'), /000102ff AAEC\/w==/);
   await first.request('terminal:spawn', { terminalId: 'term-a', cols: 120, rows: 30 });
   await shell(first, 'term-a', "printf '\\nPTY_%s\\n' OK", '\r\nPTY_OK\r\n');
   await shell(first, 'term-a', "if cat /adapter-host-marker >/dev/null 2>&1; then false; else printf '\\nBOUNDARY_%s\\n' OK; fi", '\r\nBOUNDARY_OK\r\n');

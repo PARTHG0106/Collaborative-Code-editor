@@ -1,4 +1,4 @@
-FROM node:20-slim AS builder
+FROM node:24-slim AS builder
 RUN apt-get update -y && apt-get install -y openssl ca-certificates python3 make g++
 WORKDIR /app
 COPY . .
@@ -7,7 +7,7 @@ RUN npm run db:generate --workspace=apps/server
 RUN npm run build --workspace=apps/server
 RUN cp -r apps/server/src/generated apps/server/dist/generated
 
-FROM node:20-bookworm-slim AS sandbox-toolchain
+FROM node:24-bookworm-slim AS sandbox-toolchain
 RUN apt-get update -y && apt-get install -y --no-install-recommends \
     bash openssl ca-certificates curl git gcc g++ make default-jdk-headless \
     python3 python3-venv python3-pip nano less procps unzip zip \

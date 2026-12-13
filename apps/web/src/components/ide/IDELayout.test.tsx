@@ -142,6 +142,7 @@ const file = (id: string, content: string, name = `${id}.ts`) => ({
   id, name, content, parentId: null as string | null, workspaceId: 'workspace', type: 'FILE', createdAt: '', updatedAt: '',
 });
 const response = (data: unknown) => ({ data: { success: true, data } });
+const snapshotResponse = () => ({ data: { success: true, data: { content: 'historical alpha' }, currentRevision: 'revision-0' } });
 
 describe('IDE collaborative editing', () => {
   let socket: FakeSocket;
@@ -168,7 +169,7 @@ describe('IDE collaborative editing', () => {
     mocks.apiClient.get.mockImplementation(async (url: string) => {
       if (url === '/workspaces/workspace') return response({ id: 'workspace', name: 'Test Workspace', members: [], currentUserRole: 'OWNER' });
       if (url === '/workspaces/workspace/files') return response(files);
-      if (url.endsWith('/versions/version-1')) return response({ content: 'historical alpha' });
+      if (url.endsWith('/versions/version-1')) return snapshotResponse();
       if (url.endsWith('/versions')) return response([{ id: 'version-1', version: 1, createdAt: '2026-10-03T00:00:00Z' }]);
       throw new Error(`Unexpected request: ${url}`);
     });
@@ -177,13 +178,149 @@ describe('IDE collaborative editing', () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
   async function openAlpha(onBack = vi.fn()) {
-    render(<IDELayout workspaceId="workspace" onBack={onBack} />);
-    fireEvent.click(await screen.findByText('alpha.ts'));
+    await act(async () => { render(<IDELayout workspaceId="workspace" onBack={onBack} />); });
+    fireEvent.click(screen.getByText('alpha.ts'));
     act(() => { socket.receive('file_init', { fileId: 'alpha', content: 'live alpha', version: 0, persistedVersion: 0 }); });
     expect(screen.getByRole('textbox', { name: 'Code editor' })).toHaveValue('live alpha');
   }
 
   const edits = () => socket.emit.mock.calls.filter(([event]) => event === 'edit_file');
+
+  it.each(['pending', 'saved', 'collaborator'])('preserves a %s change while Restore loads', async kind => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await openAlpha();
+    await act(async () => { fireEvent.click(screen.getByTitle('Snapshots')); });
+    const restore = screen.getByRole('button', { name: 'Restore' });
+    let complete!: (value: unknown) => void;
+    const reply = new Promise(resolve => { complete = resolve; });
+    mocks.apiClient.get.mockImplementationOnce(() => reply);
+    fireEvent.click(restore);
+    const editor = screen.getByRole('textbox', { name: 'Code editor' });
+    if (kind === 'collaborator') {
+      act(() => { socket.receive('file_edit', { fileId: 'alpha', version: 1, operation: [-10, 'newer'] }); });
+    } else {
+      fireEvent.change(editor, { target: { value: 'newer' } });
+    }
+    if (kind !== 'pending') {
+      act(() => {
+        if (kind === 'saved') socket.receive('file_edit_ack', { ...edits()[0][1], version: 1 });
+        socket.receive('file_saved', { fileId: 'alpha', version: 1 });
+      });
+    }
+    await act(async () => { complete(snapshotResponse()); await reply; });
+    expect(editor).toHaveValue('newer');
+    expect(edits()).toHaveLength(kind === 'collaborator' ? 0 : 1);
+    expect(screen.getByText(/Restore cancelled/)).toBeVisible();
+  });
+
+  it('refuses to restore against a server without conditional restore support', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await openAlpha();
+    await act(async () => { fireEvent.click(screen.getByTitle('Snapshots')); });
+    mocks.apiClient.get.mockResolvedValueOnce(response({ content: 'historical alpha' }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Restore' })); });
+    expect(screen.getByText(/does not yet support revision checks/)).toBeVisible();
+    expect(edits()).toHaveLength(0);
+    expect(screen.getByRole('textbox', { name: 'Code editor' })).toHaveValue('live alpha');
+  });
+
+  it('conditions a confirmed restore on the original revision and offers a copy', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true);
+    await openAlpha();
+    fireEvent.click(screen.getByTitle('Snapshots'));
+    const restore = await screen.findByRole('button', { name: 'Restore' });
+    fireEvent.click(restore);
+    expect(edits()).toHaveLength(0);
+    fireEvent.click(restore);
+    expect(await screen.findByRole('button', { name: 'Download preserved copy' })).toBeEnabled();
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(edits()).toHaveLength(1);
+    expect(edits()[0][1]).toMatchObject({ fileId: 'alpha', baseVersion: 0, restoreVersion: 0 });
+    expect(screen.getByRole('textbox', { name: 'Code editor' })).toHaveValue('historical alpha');
+  });
+
+  it('keeps an inactive file’s warning until its failed revision is saved', async () => {
+    await openAlpha();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Code editor' }), { target: { value: 'first edit' } });
+    act(() => {
+      socket.receive('file_edit_ack', { ...edits()[0][1], version: 1 });
+      socket.receive('file_save_error', { fileId: 'alpha', version: 1 });
+    });
+    fireEvent.click(screen.getByText('beta.ts'));
+    act(() => { socket.receive('file_init', { fileId: 'beta', content: 'live beta', version: 0 }); });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Code editor' }), { target: { value: 'other edit' } });
+    act(() => {
+      socket.receive('file_edit_ack', { ...edits()[1][1], version: 1 });
+      socket.receive('file_saved', { fileId: 'beta', version: 1 });
+      socket.receive('file_saved', { fileId: 'alpha', version: 0 });
+    });
+    expect(screen.getByText(/Changes have not been saved in alpha.ts/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry save' }));
+    expect(socket.emit).toHaveBeenCalledWith('save_file', { fileId: 'alpha' });
+    act(() => {
+      socket.receive('file_saved', { fileId: 'alpha', version: 1 });
+      socket.receive('file_save_error', { fileId: 'alpha', version: 1 });
+    });
+    expect(screen.queryByText(/Changes have not been saved/)).toBeNull();
+  });
+
+  it('searches refreshed content while preserving a dirty open document', async () => {
+    await openAlpha();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Code editor' }), { target: { value: 'local change' } });
+    files = [file('alpha', 'old database text'), file('beta', 'published change', 'newbeta.ts')];
+    await act(async () => { socket.receive('workspace_files_changed', { workspaceId: 'workspace' }); });
+    expect(await screen.findByText('newbeta.ts')).toBeVisible();
+    fireEvent.keyDown(window, { key: 'F', ctrlKey: true, shiftKey: true });
+    const input = screen.getByRole('textbox', { name: 'Search file contents' });
+    fireEvent.change(input, { target: { value: 'change' } });
+    expect(await screen.findByRole('button', { name: 'newbeta.ts, line 1: published change' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'alpha.ts, line 1: local change' })).toBeVisible();
+    expect(screen.getByRole('textbox', { name: 'Code editor' })).toHaveValue('local change');
+    expect(socket.emit).not.toHaveBeenCalledWith('join_file', { fileId: 'beta' });
+  });
+
+  it('keeps binary bytes out of the text editor and Run', async () => {
+    files.push(Object.assign(file('model', 'AAEC/w==', 'model.onnx'), { contentEncoding: 'binary-base64' }));
+    await openAlpha();
+    fireEvent.click(screen.getByText('model.onnx'));
+    expect(screen.getByText(/Binary files are read-only/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Run' })).toBeDisabled();
+    expect(socket.emit).not.toHaveBeenCalledWith('join_file', { fileId: 'model' });
+  });
+
+  it('returns focus to the visible activity when collapsing the sidebar by keyboard', async () => {
+    await openAlpha();
+    expect(document.title).toBe('Test Workspace · SyncScript');
+    const explorer = screen.getByRole('button', { name: 'Explorer' });
+    const panel = screen.getByRole('region', { name: 'Explorer' });
+    screen.getByRole('button', { name: 'Download alpha.ts' }).focus();
+    expect(panel.contains(document.activeElement)).toBe(true);
+    fireEvent.keyDown(window, { key: 'b', ctrlKey: true });
+    expect(explorer).toHaveFocus();
+    expect(panel).toHaveAttribute('inert');
+    expect(explorer).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.keyDown(window, { key: 'b', metaKey: true });
+    expect(panel).not.toHaveAttribute('inert');
+  });
+
+  it('disables Run in snapshot preview and runs live code after returning to editing', async () => {
+    await openAlpha();
+    fireEvent.click(screen.getByTitle('Snapshots'));
+    fireEvent.click(await screen.findByRole('button', { name: 'View' }));
+    const back = await screen.findByRole('button', { name: 'Back to editing' });
+    const run = screen.getByRole('button', { name: 'Run' });
+    expect(run).toBeDisabled();
+    fireEvent.click(run);
+    expect(socket.emit).not.toHaveBeenCalledWith('execution:start', expect.anything());
+    fireEvent.click(back);
+    fireEvent.click(run);
+    await waitFor(() => expect(socket.emit).toHaveBeenCalledWith('execution:start', expect.objectContaining({ code: 'live alpha' })));
+    expect(socket.emit.mock.calls.filter(([event]) => event === 'execution:start')).toHaveLength(1);
+    act(() => {
+      socket.receive('execution:started', { sessionId: 'run-alpha' });
+      socket.receive('execution:completed', { sessionId: 'run-alpha', exitCode: 0 });
+    });
+  });
 
   // Await the model-restoration frame itself rather than racing waitFor's
   // one-second polling deadline while CI is busy with other workspaces.
@@ -389,10 +526,11 @@ describe('IDE collaborative editing', () => {
 
   it('keeps the live cursor through snapshot previews and restores it when returning to editing', async () => {
     saveSession({ positions: { alpha: { lineNumber: 1, column: 4 } } });
-    render(<IDELayout workspaceId="workspace" onBack={vi.fn()} />);
-    await screen.findByRole('button', { name: 'Close alpha.ts' });
+    await act(async () => { render(<IDELayout workspaceId="workspace" onBack={vi.fn()} />); });
+    expect(socket.emit).toHaveBeenCalledWith('join_file', { fileId: 'alpha' });
     act(() => { socket.receive('file_init', { fileId: 'alpha', content: 'live alpha', version: 0 }); });
-    await waitFor(() => expect(mocks.setPosition).toHaveBeenCalledWith({ lineNumber: 1, column: 4 }));
+    await nextEditorFrame();
+    expect(mocks.setPosition).toHaveBeenCalledWith({ lineNumber: 1, column: 4 });
     act(() => { mocks.onCursor?.({ position: { lineNumber: 1, column: 8 } }); });
     const liveCursor = mocks.onCursor;
     fireEvent.click(screen.getByTitle('Snapshots'));
@@ -401,7 +539,8 @@ describe('IDE collaborative editing', () => {
     act(() => { liveCursor?.({ position: { lineNumber: 1, column: 1 } }); window.dispatchEvent(new Event('pagehide')); });
     expect(readEditorSession('self', 'workspace')?.positions.alpha).toEqual({ lineNumber: 1, column: 8 });
     fireEvent.click(screen.getByRole('button', { name: 'Back to editing' }));
-    await waitFor(() => expect(mocks.setPosition).toHaveBeenLastCalledWith({ lineNumber: 1, column: 8 }));
+    await nextEditorFrame();
+    expect(mocks.setPosition).toHaveBeenLastCalledWith({ lineNumber: 1, column: 8 });
     expect(edits()).toHaveLength(0);
   });
 
@@ -455,10 +594,12 @@ describe('IDE collaborative editing', () => {
 
   it('does not replay an initial cursor restoration on reconnect or save a model-flush default', async () => {
     saveSession({ positions: { alpha: { lineNumber: 1, column: 3 } } });
-    render(<IDELayout workspaceId="workspace" onBack={vi.fn()} />);
-    await screen.findByRole('button', { name: 'Close alpha.ts' });
+    await act(async () => { render(<IDELayout workspaceId="workspace" onBack={vi.fn()} />); });
+    expect(screen.getByRole('button', { name: 'Close alpha.ts' })).toBeInTheDocument();
+    expect(socket.emit).toHaveBeenCalledWith('join_file', { fileId: 'alpha' });
     act(() => { socket.receive('file_init', { fileId: 'alpha', content: 'live alpha', version: 0 }); });
-    await waitFor(() => expect(mocks.setPosition).toHaveBeenCalledWith({ lineNumber: 1, column: 3 }));
+    await nextEditorFrame();
+    expect(mocks.setPosition).toHaveBeenCalledWith({ lineNumber: 1, column: 3 });
     act(() => { mocks.onCursor?.({ position: { lineNumber: 1, column: 6 } }); });
     mocks.setPosition.mockClear();
     act(() => { socket.connected = false; socket.receive('disconnect'); });
@@ -578,6 +719,7 @@ describe('IDE collaborative editing', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Run' }));
     await waitFor(() => expect(socket.emit).toHaveBeenCalledWith('execution:start', expect.anything()));
     fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    expect(screen.getByRole('button', { name: 'Stopping…' })).toBeDisabled();
     expect(socket.emit).not.toHaveBeenCalledWith('execution:cancel', expect.anything());
     act(() => { socket.receive('execution:started', { sessionId: 'late-run' }); });
     expect(socket.emit).toHaveBeenCalledWith('execution:cancel', { sessionId: 'late-run' });

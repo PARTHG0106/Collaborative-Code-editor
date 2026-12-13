@@ -53,6 +53,9 @@
 .site-input::placeholder { color: var(--site-muted); opacity: .8; }
 .site-input:focus { border-color: var(--site-accent); }
 .site-muted { color: var(--site-muted); }
+.site-not-found { padding-block: clamp(48px, 12vh, 144px); max-width: 680px; }
+.site-not-found h1 { font-size: clamp(28px, 6vw, 40px); margin-block: 12px; }
+.site-not-found-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
 .site-eyebrow { color: var(--site-muted); font-family: var(--font-mono); font-size: 11px; font-weight: 400; letter-spacing: .02em; }
 .site-skip-link { position: fixed; top: 10px; left: 10px; z-index: 200; padding: 8px 12px; border: 1px solid var(--site-border); border-radius: 4px; color: var(--site-text); background: var(--site-surface); transform: translateY(-160%); }
 .site-skip-link:focus { transform: translateY(0); }

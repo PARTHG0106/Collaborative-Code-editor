@@ -3,8 +3,8 @@ import { EventEmitter } from 'events';
 import type { Server, Socket } from 'socket.io';
 import { provisionRuntime, runtimeToken } from './runtimeProvisioner.js';
 
-export type RuntimeFile = { path: string; type: 'FILE' | 'FOLDER'; content?: string };
-type TreeItem = { id: string; name: string; parentId: string | null; type: string; content: string | null };
+export type RuntimeFile = { path: string; type: 'FILE' | 'FOLDER'; content?: string; contentEncoding?: 'binary-base64' };
+type TreeItem = { id: string; name: string; parentId: string | null; type: string; content: string | null; contentEncoding?: string | null };
 type RuntimeReply = { ok: boolean; result?: unknown; error?: string };
 
 export function workspaceFiles(items: TreeItem[]): RuntimeFile[] {
@@ -35,7 +35,11 @@ export function workspaceFiles(items: TreeItem[]): RuntimeFile[] {
     const filePath = resolve(item.id);
     if (paths.has(filePath)) throw new Error('Duplicate workspace file path.');
     paths.add(filePath);
-    return { path: filePath, type: item.type === 'FOLDER' ? 'FOLDER' : 'FILE', ...(item.type === 'FILE' ? { content: item.content || '' } : {}) };
+    if (item.type === 'FOLDER') return { path: filePath, type: 'FOLDER' };
+    return {
+      path: filePath, type: 'FILE', content: item.content ?? '',
+      ...(item.contentEncoding === 'binary-base64' ? { contentEncoding: item.contentEncoding } : {}),
+    };
   });
 }
 

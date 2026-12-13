@@ -1,15 +1,23 @@
 import { RuntimeCallbacks } from '../types';
 import { JavaScriptRuntime } from './JavaScriptRuntime';
 
+type Compiler = typeof import('typescript');
+let compilerLoad: Promise<Compiler> | undefined;
+
 export class TypeScriptRuntime {
   private jsRuntime = new JavaScriptRuntime();
-  private tsLoaded = false;
+  private cancelCompilation?: () => void;
 
   async execute(code: string, callbacks: RuntimeCallbacks): Promise<void> {
+    this.terminate();
+    let cancel!: () => void;
+    const cancelled = new Promise<void>(resolve => { cancel = resolve; });
+    this.cancelCompilation = cancel;
     callbacks.onStdout('\x1b[36m[Transpiling TypeScript...]\x1b[0m\r\n');
 
     try {
-      const ts = await this.loadTypeScript();
+      const ts = await Promise.race([this.loadTypeScript(), cancelled]);
+      if (!ts || this.cancelCompilation !== cancel) return callbacks.onExit(130);
       const transpiled = ts.transpileModule(code, {
         compilerOptions: {
           target: ts.ScriptTarget.ES2022,
@@ -20,30 +28,46 @@ export class TypeScriptRuntime {
         },
       }).outputText;
 
+      if (this.cancelCompilation !== cancel) return callbacks.onExit(130);
       callbacks.onStdout('\x1b[36m[Running...]\x1b[0m\r\n');
+      if (this.cancelCompilation !== cancel) return callbacks.onExit(130);
+      this.cancelCompilation = undefined;
       return this.jsRuntime.execute(transpiled, callbacks);
-    } catch (err: any) {
-      callbacks.onStderr(`TypeScript compilation error:\r\n${err.message}\r\n`);
+    } catch (err) {
+      if (this.cancelCompilation !== cancel) return callbacks.onExit(130);
+      this.cancelCompilation = undefined;
+      callbacks.onStderr(`TypeScript compilation error:\r\n${err instanceof Error ? err.message : err}\r\n`);
       callbacks.onExit(1);
     }
   }
 
   sendInput(text: string) { this.jsRuntime.sendInput(text); }
-  terminate() { this.jsRuntime.terminate(); }
+  terminate() {
+    this.cancelCompilation?.();
+    this.cancelCompilation = undefined;
+    this.jsRuntime.terminate();
+  }
 
-  private async loadTypeScript(): Promise<any> {
-    if ((window as any).ts) return (window as any).ts;
+  private async loadTypeScript(): Promise<Compiler> {
+    const host = window as Window & { ts?: Compiler };
+    if (host.ts) return host.ts;
 
-    if (!this.tsLoaded) {
-      await new Promise<void>((resolve, reject) => {
+    if (!compilerLoad) {
+      compilerLoad = new Promise<Compiler>((resolve, reject) => {
         const script = document.createElement('script');
         script.src = 'https://cdn.jsdelivr.net/npm/typescript@5.5/lib/typescript.min.js';
-        script.onload = () => { this.tsLoaded = true; resolve(); };
-        script.onerror = () => reject(new Error('Failed to load TypeScript compiler'));
+        const failed = () => {
+          script.remove();
+          reject(new Error('Failed to load TypeScript compiler'));
+        };
+        script.onload = () => host.ts ? resolve(host.ts) : failed();
+        script.onerror = failed;
         document.head.appendChild(script);
+      }).finally(() => {
+        compilerLoad = undefined;
       });
     }
 
-    return (window as any).ts;
+    return compilerLoad;
   }
 }

@@ -91,6 +91,40 @@ describe('File System Routes', () => {
   });
 
   describe('POST /api/workspaces/:workspaceId/files', () => {
+    it.each([
+      ['binary-base64', 'AAEC/w==', 4],
+      ['binary-base64', '', 0],
+      ['text', '🌍', 4],
+      ['text', 'data:image/png;base64,AAEC/w==', 30],
+    ] as const)('stores %s encoding and derives the original length of %j on the server', async (contentEncoding, content, originalByteLength) => {
+      vi.mocked(prisma.workspaceMember.findUnique).mockResolvedValue({ role: 'EDITOR' } as any);
+      vi.mocked(prisma.fileSystemItem.findFirst).mockResolvedValue(null);
+      const stored = { id: 'file-1', contentEncoding, content, originalByteLength };
+      vi.mocked(prisma.fileSystemItem.create).mockResolvedValue(stored as any);
+      const response = await request(app).post('/api/workspaces/ws-123/files/encoded')
+        .set('Authorization', `Bearer ${accessToken}`)
+        .send({ name: 'model.onnx', type: 'FILE', contentEncoding, content, originalByteLength: 12345 });
+      expect(response.status).toBe(201);
+      expect(prisma.fileSystemItem.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({ contentEncoding, content, originalByteLength }),
+      });
+      expect(response.body.data).toMatchObject({ contentEncoding, content, originalByteLength });
+    });
+
+    it.each([
+      { type: 'FOLDER', contentEncoding: 'text' },
+      { type: 'FILE', contentEncoding: 'binary-base64', content: null },
+      { type: 'FILE', contentEncoding: 'binary-base64', content: 'AA!!' },
+      { type: 'FILE', contentEncoding: 'binary-base64', content: 'AAAA====' },
+      { type: 'FILE', contentEncoding: 'unknown', content: 'AAAA' },
+    ])('rejects invalid encoding metadata %j', async metadata => {
+      vi.mocked(prisma.workspaceMember.findUnique).mockResolvedValue({ role: 'EDITOR' } as any);
+      const response = await request(app).post('/api/workspaces/ws-123/files')
+        .set('Authorization', `Bearer ${accessToken}`).send({ name: 'file', ...metadata });
+      expect(response.status).toBe(400);
+      expect(prisma.fileSystemItem.create).not.toHaveBeenCalled();
+    });
+
     it('should return 403 if viewer tries to create a file', async () => {
       vi.mocked(prisma.workspaceMember.findUnique).mockResolvedValue({
         id: 'member-1',
@@ -169,6 +203,29 @@ describe('File System Routes', () => {
   });
 
   describe('PATCH /api/workspaces/:workspaceId/files/:id', () => {
+    it('keeps binary contents read-only while allowing a rename and reload', async () => {
+      const file = {
+        id: 'file-1', name: 'model.onnx', workspaceId: 'ws-123', type: 'FILE', parentId: null,
+        content: 'AAEC/w==', contentEncoding: 'binary-base64', originalByteLength: 4,
+      };
+      vi.mocked(prisma.workspaceMember.findUnique).mockResolvedValue({ role: 'OWNER' } as any);
+      vi.mocked(prisma.fileSystemItem.findUnique).mockResolvedValue(file as any);
+      const url = '/api/workspaces/ws-123/files/file-1';
+      const auth = `Bearer ${accessToken}`;
+      const edit = await request(app).patch(url).set('Authorization', auth).send({ content: 'source', name: 'file.txt' });
+      expect(edit.status).toBe(409);
+      expect(prisma.fileSystemItem.update).not.toHaveBeenCalled();
+
+      const renamed = { ...file, name: 'file.txt' };
+      vi.mocked(prisma.fileSystemItem.update).mockResolvedValue(renamed as any);
+      const rename = await request(app).patch(url).set('Authorization', auth).send({ name: renamed.name });
+      expect(rename.status).toBe(200);
+      expect(prisma.fileSystemItem.update).toHaveBeenCalledWith({ where: { id: file.id }, data: { name: renamed.name } });
+      vi.mocked(prisma.fileSystemItem.findMany).mockResolvedValue([renamed] as any);
+      const reload = await request(app).get('/api/workspaces/ws-123/files').set('Authorization', auth);
+      expect(reload.body.data).toEqual([renamed]);
+    });
+
     it('should rename file successfully', async () => {
       vi.mocked(prisma.workspaceMember.findUnique).mockResolvedValue({
         id: 'member-1',

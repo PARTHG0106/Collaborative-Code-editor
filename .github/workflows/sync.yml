@@ -14,13 +14,18 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version-file: '.nvmrc'
           cache: 'npm'
       - run: npm ci
       - run: npm run db:generate --workspace=apps/server
       - run: npm run lint
       - run: npm run build
       - run: npm test
+      - name: Test local agent cancellation
+        working-directory: syncscript-agent
+        run: |
+          npm ci
+          npm test
       - name: Build and test native sandbox
         run: |
           docker build --target sandbox-toolchain -t syncscript-sandbox-test .
@@ -32,13 +37,28 @@ jobs:
   sync:
     needs: verify
     runs-on: ubuntu-latest
+    concurrency:
+      group: syncscript-hugging-face-main
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           lfs: true
+      - name: Skip superseded release
+        id: revision
+        run: |
+          git fetch origin main --no-tags
+          latest=$(git rev-parse origin/main)
+          if [ "$GITHUB_SHA" != "$latest" ]; then
+            echo "::notice::Skipping superseded release $GITHUB_SHA; main is now $latest."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "current=true" >> "$GITHUB_OUTPUT"
       - name: Push to Hub
+        if: steps.revision.outputs.current == 'true'
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          git push --force https://Parthg0106:$HF_TOKEN@huggingface.co/spaces/Parthg0106/syncscript-api main
+          git push --force "https://Parthg0106:$HF_TOKEN@huggingface.co/spaces/Parthg0106/syncscript-api" "$GITHUB_SHA:refs/heads/main"

@@ -65,8 +65,7 @@ export function useCollaborativeFiles(
     const onSaved = ({ fileId, version }: { fileId: string; version: number }) => {
       const document = documents.current.get(fileId);
       if (!document) return;
-      document.persistedVersion = Math.max(document.persistedVersion, version);
-      setError(null);
+      document.confirmSave(version);
       publish(fileId, document);
     };
     const onDeleted = ({ fileId }: { fileId: string }) => {
@@ -75,12 +74,18 @@ export function useCollaborativeFiles(
       deletedFiles.current.add(fileId);
       if (document.status !== 'saved') document.preserveRecovery();
       document.pending = [];
+      document.failedSaveVersion = null;
       document.persistedVersion = document.version;
       document.ready = false;
       setRevision(value => value + 1);
     };
-    const onSaveError = ({ fileId }: { fileId: string }) => {
-      if (documents.current.has(fileId)) setError('Changes have not been saved. Keep this workspace open; press Ctrl+S to retry.');
+    const onSaveError = ({ fileId, version }: { fileId: string; version?: number }) => {
+      const document = documents.current.get(fileId);
+      if (!document || deletedFiles.current.has(fileId)) return;
+      const failed = version ?? document.version;
+      if (failed <= document.persistedVersion) return;
+      document.failedSaveVersion = Math.max(document.failedSaveVersion ?? 0, failed);
+      setRevision(value => value + 1);
     };
     const onDenied = ({ event, message, fileId }: { event: string; message: string; fileId?: string }) => {
       if (!['join_file', 'edit_file'].includes(event)) return;
@@ -102,6 +107,7 @@ export function useCollaborativeFiles(
     };
     socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
+    socket.on('server_draining', onDisconnect);
     socket.on('file_init', onInit);
     socket.on('file_resync', onInit);
     socket.on('file_edit', onOperation);
@@ -118,6 +124,7 @@ export function useCollaborativeFiles(
       });
       socket.off('connect', onConnect);
       socket.off('disconnect', onDisconnect);
+      socket.off('server_draining', onDisconnect);
       socket.off('file_init', onInit);
       socket.off('file_resync', onInit);
       socket.off('file_edit', onOperation);
@@ -145,6 +152,19 @@ export function useCollaborativeFiles(
     flush(fileId, document);
   }, [flush, publish]);
 
+  // Check the current buffer at completion, not React state captured before the fetch.
+  const restoreSnapshot = useCallback((fileId: string, version: number, before: string, content: string) => {
+    const document = documents.current.get(fileId);
+    if (!document?.ready || !socketRef.current?.connected || document.status !== 'saved'
+      || document.version !== version || document.content !== before) return false;
+    if (before === content) return true;
+    document.preserveRecovery(before);
+    document.change(content, crypto.randomUUID(), undefined, version);
+    publish(fileId, document);
+    flush(fileId, document);
+    return true;
+  }, [flush, publish]);
+
   const hasPendingChanges = Array.from(documents.current.values()).some(document => document.status !== 'saved' || document.recoveries.length > 0);
   const dismissRecovery = useCallback((fileId: string, recoveryId: number) => {
     const document = documents.current.get(fileId);
@@ -163,19 +183,21 @@ export function useCollaborativeFiles(
     }
     return contents;
   }, []);
+  const saveFile = useCallback((fileId: string) => {
+    const document = documents.current.get(fileId);
+    if (!document?.ready || !socketRef.current?.connected) return;
+    flush(fileId, document);
+    socketRef.current.emit('save_file', { fileId });
+  }, [flush]);
   useEffect(() => {
     const save = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return;
       event.preventDefault();
-      const document = activeFileId ? documents.current.get(activeFileId) : undefined;
-      if (document?.ready && socket?.connected) {
-        flush(activeFileId!, document);
-        socket.emit('save_file', { fileId: activeFileId });
-      }
+      if (activeFileId) saveFile(activeFileId);
     };
     window.addEventListener('keydown', save);
     return () => window.removeEventListener('keydown', save);
-  }, [activeFileId, socket, flush]);
+  }, [activeFileId, saveFile]);
   useEffect(() => {
     if (!hasPendingChanges) return;
     const beforeUnload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ''; };
@@ -186,6 +208,12 @@ export function useCollaborativeFiles(
   const document = activeFileId ? documents.current.get(activeFileId) : undefined;
   return {
     content: document?.content ?? initialContent,
+    version: document?.version ?? 0,
+    restoreSnapshot,
+    saveFile,
+    failedSaves: Array.from(documents.current.entries())
+      .filter(([, doc]) => doc.failedSaveVersion !== null)
+      .map(([fileId, doc]) => ({ fileId, ready: doc.ready && !!socket?.connected })),
     ready: !!document?.ready && !!socket?.connected,
     saveStatus: document?.status ?? 'saved',
     replaceContent,

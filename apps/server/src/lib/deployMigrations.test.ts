@@ -168,7 +168,8 @@ describe('production migration preflight against PostgreSQL', () => {
     expect(run.mock.calls).toEqual([
       ...HISTORICAL_CHECKPOINT.map(name => [['resolve', '--applied', name]]), [['deploy']],
     ]);
-    expect((await db.query('SELECT content, content_key FROM file_system_items')).rows).toEqual([{ content: 'print(42)', content_key: null }]);
+    expect((await db.query('SELECT content, content_key, content_encoding, original_byte_length FROM file_system_items')).rows)
+      .toEqual([{ content: 'print(42)', content_key: null, content_encoding: null, original_byte_length: null }]);
     expect((await db.query('SELECT content, version FROM file_versions')).rows).toEqual([{ content: 'print(41)', version: 1 }]);
     expect((await db.query('SELECT token_hash FROM refresh_tokens')).rows).toEqual([{
       token_hash: crypto.createHash('sha256').update('legacy-session-secret').digest('hex'),

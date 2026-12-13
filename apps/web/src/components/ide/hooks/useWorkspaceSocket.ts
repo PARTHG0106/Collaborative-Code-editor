@@ -107,7 +107,7 @@ export function useWorkspaceSocket(workspaceId: string, chatVisible = false): Us
     setSocket(null);
     if (!hasAccessToken) { setChatHistoryLoading(false); return; }
 
-    const wsUrl = (import.meta as any).env?.VITE_WS_URL || 'http://localhost:3000';
+    const wsUrl = import.meta.env.VITE_WS_URL?.trim() || (import.meta.env.DEV ? 'http://localhost:3000' : window.location.origin);
     let handshakeToken = accessTokenRef.current;
     // Token refresh must not tear down a healthy editing connection. Socket.IO
     // invokes this callback for each handshake, including reconnects.
@@ -121,6 +121,7 @@ export function useWorkspaceSocket(workspaceId: string, chatVisible = false): Us
     let active = true;
     let historyRequest = 0;
     let retriedAuthentication = false;
+    let restarting = false;
     setSocket(newSocket);
 
     const fetchChatHistory = async () => {
@@ -145,6 +146,7 @@ export function useWorkspaceSocket(workspaceId: string, chatVisible = false): Us
 
     const onConnect = () => {
       if (!active) return;
+      restarting = false;
       retriedAuthentication = false;
       setIsConnected(true);
       setPresenceReady(false);
@@ -185,8 +187,18 @@ export function useWorkspaceSocket(workspaceId: string, chatVisible = false): Us
       }
     });
 
+    newSocket.on('server_draining', ({ reconnect }) => {
+      if (active && reconnect === true) restarting = true;
+    });
+
     newSocket.on('disconnect', (reason) => {
       if (!active) return;
+      // Transport failures already use Socket.IO's backoff. A server-initiated
+      // namespace disconnect requires an explicit reconnect after a restart.
+      if (restarting && reason === 'io server disconnect') {
+        restarting = false;
+        newSocket.connect();
+      }
       setIsConnected(false);
       setPresenceReady(false);
       setActiveCollaborators([]);

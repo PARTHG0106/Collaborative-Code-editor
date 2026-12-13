@@ -1,9 +1,11 @@
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import { Server as HTTPServer } from 'http';
+import { createHash } from 'node:crypto';
 import jwt from 'jsonwebtoken';
 import { config } from './config/index.js';
 import { originAllowlist } from './lib/corsOrigins.js';
 import prisma from './lib/prisma.js';
+import { ApiError } from './middleware/errorHandler.js';
 import { registerExecutionHandlers } from './execution/executionSocket.js';
 import { initializeRuntimeGateway, connectedRuntime, workspaceFiles } from './execution/workspaceRuntime.js';
 import {
@@ -58,6 +60,7 @@ interface FileState {
   evictTimer?: NodeJS.Timeout;
   persistTimer?: NodeJS.Timeout;
   persistPromise?: Promise<any>;
+  stopMirror?: () => void;
   snapshotPromise?: Promise<void>;
 }
 
@@ -65,6 +68,8 @@ interface FileState {
 const activeFiles = new Map<string, FileState>();
 const loadingFiles = new Map<string, Promise<FileState>>();
 let activeIO: SocketIOServer | undefined;
+let draining = false;
+const pendingHandlers = new Set<Promise<void>>();
 
 // Workspace online presence lists: workspaceId -> Map<socketId, UserPayload>
 const workspacePresences = new Map<string, Map<string, UserPayload>>();
@@ -160,6 +165,7 @@ function loadFileState(fileId: string, workspaceId: string): Promise<FileState> 
     loading = (async () => {
       const dbItem = await prisma.fileSystemItem.findUnique({ where: { id: fileId } });
       if (!dbItem || dbItem.type !== 'FILE' || dbItem.workspaceId !== workspaceId) throw new AuthzError('File not found');
+      if (dbItem.contentEncoding === 'binary-base64') throw new AuthzError('Binary files are read-only');
       // A delete can finish while this DB read is pending. Its result
       // must not recreate the in-memory state we just discarded.
       if (loadingFiles.get(fileId) !== loading) throw new AuthzError('File not found');
@@ -206,9 +212,9 @@ function persistFile(fileId: string, state: FileState): Promise<any> {
   const version = state.version;
   const write = (state.persistPromise ?? Promise.resolve()).catch(() => undefined).then(async () => {
     const updated = await prisma.fileSystemItem.update({ where: { id: fileId }, data: { content } });
-    await syncFileToDisk(fileId, state.workspaceId, content);
     state.persistedVersion = version;
     activeIO?.to(`file:${fileId}`).emit('file_saved', { fileId, version });
+    if (!draining) await syncFileToDisk(fileId, state, content);
     return updated;
   });
   state.persistPromise = write;
@@ -216,11 +222,13 @@ function persistFile(fileId: string, state: FileState): Promise<any> {
 }
 
 function schedulePersistence(fileId: string, state: FileState, retryAttempt = 0): void {
+  if (draining) return;
   if (state.persistTimer) clearTimeout(state.persistTimer);
   state.persistTimer = setTimeout(() => {
+    const version = state.version;
     void persistFile(fileId, state).catch((error) => {
       console.error(`Failed to persist socket edit for file ${fileId}:`, error);
-      activeIO?.to(`file:${fileId}`).emit('file_save_error', { fileId, message: 'Changes could not be saved. Please retry.' });
+      activeIO?.to(`file:${fileId}`).emit('file_save_error', { fileId, version, message: 'Changes could not be saved. Please retry.' });
       if (retryAttempt < 3 && activeFiles.get(fileId) === state) {
         schedulePersistence(fileId, state, retryAttempt + 1);
       }
@@ -229,9 +237,23 @@ function schedulePersistence(fileId: string, state: FileState, retryAttempt = 0)
   state.persistTimer.unref?.();
 }
 
+// In-memory edit counters can restart at zero after eviction. Include the
+// actual contents so that a stale snapshot preview cannot match a new file state.
+export function restoreRevision(fileId: string, persistedContent: string): string {
+  const state = activeFiles.get(fileId);
+  const hash = createHash('sha256').update(state?.content ?? persistedContent).digest('hex');
+  return `${state?.version ?? 0}-${hash}`;
+}
+
 /** HTTP replacements use the same history as edits, including snapshot restores. */
-export async function replaceFileContent(fileId: string, workspaceId: string, content: string, userId: string): Promise<any> {
+export async function replaceFileContent(fileId: string, workspaceId: string, content: string, userId: string, expectedRevision?: string): Promise<any> {
+  if (draining) throw new ApiError(503, 'Server restarting. Please reconnect and retry.');
   const state = activeFiles.get(fileId) ?? await loadFileState(fileId, workspaceId);
+  if (draining) throw new ApiError(503, 'Server restarting. Please reconnect and retry.');
+  if (expectedRevision !== undefined && expectedRevision !== restoreRevision(fileId, state.content)) {
+    scheduleEviction(fileId, userId);
+    throw new ApiError(409, 'File changed since preview. Review the current file before restoring.');
+  }
   const operation = operationFromSplices(state.content.length, [{ offset: 0, length: state.content.length, text: content }]);
   recordOperation(state, operation, userId, `http:${userId}`);
   activeIO?.to(`file:${fileId}`).emit('file_edit', { fileId, operation, version: state.version, userId, socketId: `http:${userId}` });
@@ -273,19 +295,27 @@ async function snapshotFile(fileId: string, userId: string): Promise<void> {
 }
 
 /** Send persisted editor text to its dedicated container, never to the API filesystem. */
-async function syncFileToDisk(fileId: string, workspaceId: string, content: string): Promise<void> {
+async function syncFileToDisk(fileId: string, state: FileState, content: string): Promise<void> {
+  const { workspaceId } = state;
   const runtime = connectedRuntime(workspaceId);
   if (!runtime) return;
   try {
     const items = await prisma.fileSystemItem.findMany({ where: { workspaceId } });
     const index = items.findIndex(item => item.id === fileId);
-    if (index < 0) return;
+    if (index < 0 || draining) return;
     const relative = workspaceFiles(items)[index].path;
-    await runtime.request('write-file', { path: relative, content });
+    // A mirror RPC can take 30s. During shutdown it must not block a newer
+    // database write queued behind this one on the same file.
+    await Promise.race([
+      runtime.request('write-file', { path: relative, content }),
+      new Promise<void>(resolve => { state.stopMirror = resolve; }),
+    ]);
   } catch (error) {
     // Database persistence has succeeded. A runtime outage cannot turn a saved
     // edit into an unsaved one; a later runtime start materializes the database.
     console.warn('Workspace runtime mirror failed:', error instanceof Error ? error.message : 'Unknown error');
+  } finally {
+    state.stopMirror = undefined;
   }
 }
 
@@ -294,6 +324,7 @@ async function syncFileToDisk(fileId: string, workspaceId: string, content: stri
  * this, activeFiles retained every file ever opened for the process lifetime.
  */
 function scheduleEviction(fileId: string, userId: string): void {
+  if (draining) return;
   const fileState = activeFiles.get(fileId);
   if (!fileState || fileState.participants.size > 0) return;
 
@@ -305,6 +336,7 @@ function scheduleEviction(fileId: string, userId: string): void {
 
     // Snapshot before discarding, otherwise the last edits never reach history.
     await snapshotFile(fileId, userId);
+    if (draining) return;
     try {
       await persistFile(fileId, current);
       // A participant may have rejoined while the writes were running.
@@ -324,8 +356,49 @@ function scheduleEviction(fileId: string, userId: string): void {
   fileState.evictTimer.unref?.();
 }
 
+export function unsavedRevisions(): Array<{ fileId: string; version: number }> {
+  return [...activeFiles].flatMap(([fileId, state]) =>
+    state.version > state.persistedVersion ? [{ fileId, version: state.version }] : []);
+}
+
+/** Freeze the accepted revisions synchronously, before waiting on any I/O. */
+export async function drainSocketServer(io: SocketIOServer): Promise<void> {
+  draining = true;
+  io.emit('server_draining', { reconnect: true });
+  // An explicit save can itself be waiting on a mirror. Release that wait
+  // before joining the handlers so a slow runtime cannot stall the final flush.
+  for (const state of activeFiles.values()) {
+    clearTimeout(state.persistTimer);
+    clearTimeout(state.evictTimer);
+    state.stopMirror?.();
+  }
+  // Let handlers which were already accepted finish recording their edit
+  // before taking the snapshot used by the final persistence pass.
+  await Promise.all([...pendingHandlers]);
+  const writes = [...activeFiles].map(async ([fileId, state]) => {
+    // An earlier write can fail or already cover the latest revision.
+    await state.persistPromise?.catch(() => undefined);
+    if (state.version > state.persistedVersion && activeFiles.get(fileId) === state) {
+      try {
+        await persistFile(fileId, state);
+      } catch {
+        console.error(`Shutdown could not flush file ${fileId} revision ${state.version}.`);
+        io.to(`file:${fileId}`).emit('file_save_error', {
+          fileId, version: state.version, message: 'Save failed during restart. Keep your draft and retry after reconnecting.',
+        });
+      }
+    }
+    await state.snapshotPromise;
+  });
+  await Promise.all(writes);
+  // Socket.IO closes upgraded transports and waits for HTTP requests to finish.
+  await io.close();
+}
+
 export function initSocketServer(httpServer: HTTPServer): SocketIOServer {
+  draining = false;
   const io = new SocketIOServer(httpServer, {
+    allowRequest: (_request, callback) => callback(null, !draining),
     cors: {
       // Reuse the same normalized allowlist as the HTTP layer (app.ts) so the
       // WebSocket upgrade cannot drift from it. Passing the raw config array
@@ -367,6 +440,10 @@ export function initSocketServer(httpServer: HTTPServer): SocketIOServer {
   });
 
   io.on('connection', (socket: Socket) => {
+    socket.use((_packet, next) => {
+      if (!draining) next();
+      else socket.emit('server_draining', { reconnect: true });
+    });
     const currentUser = socket.data.user as UserPayload;
     console.info(`⚡ User connected to socket: ${currentUser.name} (${currentUser.email})`);
 
@@ -378,8 +455,11 @@ export function initSocketServer(httpServer: HTTPServer): SocketIOServer {
     // calls did not: a leave or edit could overtake a file initialization.
     function enqueue(event: string, action: () => Promise<void>, fileId?: string): void {
       eventQueue = eventQueue.then(async () => {
-        if (socket.connected) await action();
+        if (socket.connected && !draining) await action();
       }).catch((error) => denied(event, error, fileId));
+      const pending = eventQueue;
+      pendingHandlers.add(pending);
+      void pending.finally(() => pendingHandlers.delete(pending));
     }
 
     function denied(event: string, err: unknown, fileId?: string): void {
@@ -407,7 +487,7 @@ export function initSocketServer(httpServer: HTTPServer): SocketIOServer {
           const reply = typeof acknowledge === 'function' ? acknowledge : undefined;
           try {
             const role = await requireWorkspaceRole(currentUser.id, payload?.workspaceId, roles);
-            if (!socket.connected) return;
+            if (!socket.connected || draining) return;
             await handler(payload, role);
             reply?.({ success: true });
           } catch (error) {
@@ -427,7 +507,7 @@ export function initSocketServer(httpServer: HTTPServer): SocketIOServer {
       socket.on(event, (payload: any = {}) => {
         const handle = async () => {
           const ctx = await requireFileRole(currentUser.id, payload?.fileId, roles);
-          if (socket.connected) await handler(payload, ctx);
+          if (socket.connected && !draining) await handler(payload, ctx);
         };
         // Read-only cursor presence must not hold up edits while its auth
         // lookup is waiting on the database. Content and room changes remain
@@ -509,7 +589,7 @@ export function initSocketServer(httpServer: HTTPServer): SocketIOServer {
     // ----------------------------------------------------
     onFile('join_file', READ_ROLES, async ({ fileId, sinceVersion }, { workspaceId }) => {
       const fileState = activeFiles.get(fileId) ?? await loadFileState(fileId, workspaceId);
-      if (!socket.connected) {
+      if (!socket.connected || draining) {
         scheduleEviction(fileId, currentUser.id);
         return;
       }
@@ -550,15 +630,16 @@ export function initSocketServer(httpServer: HTTPServer): SocketIOServer {
     onFile('save_file', WRITE_ROLES, async ({ fileId }) => {
       const fileState = activeFiles.get(fileId);
       if (!fileState || !joinedFiles.has(fileId)) throw new AuthzError('Join the file before saving');
+      const version = fileState.version;
       try {
         await persistFile(fileId, fileState);
       } catch {
-        socket.emit('file_save_error', { fileId, message: 'Changes could not be saved. Please retry.' });
+        socket.emit('file_save_error', { fileId, version, message: 'Changes could not be saved. Please retry.' });
         schedulePersistence(fileId, fileState, 1);
       }
     });
 
-    onFile('edit_file', WRITE_ROLES, async ({ fileId, baseVersion, edit, operation, editId }) => {
+    onFile('edit_file', WRITE_ROLES, async ({ fileId, baseVersion, edit, operation, editId, restoreVersion }) => {
       const fileState = activeFiles.get(fileId);
       if (!fileState || !joinedFiles.has(fileId)) throw new AuthzError('Join the file before editing');
       const resync = (conflict = false) => {
@@ -580,6 +661,16 @@ export function initSocketServer(httpServer: HTTPServer): SocketIOServer {
       if (duplicate) {
         socket.emit('file_edit_ack', { fileId, ...duplicate, content: fileState.content });
         if (fileState.persistedVersion < fileState.version) schedulePersistence(fileId, fileState);
+        return;
+      }
+      // A full snapshot is conditional on the revision the user confirmed.
+      // Transforming this operation across remote edits would replace newer work.
+      if (restoreVersion !== undefined && (restoreVersion !== baseVersion || restoreVersion !== fileState.version)) {
+        socket.emit('file_resync', {
+          fileId, content: fileState.content, version: fileState.version,
+          persistedVersion: fileState.persistedVersion, conflict: true,
+          message: 'Restore cancelled because the file changed. Review the current file before trying again.',
+        });
         return;
       }
       if (!Number.isInteger(baseVersion) || baseVersion < fileState.historyBase || baseVersion > fileState.version) {

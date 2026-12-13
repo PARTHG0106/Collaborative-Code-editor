@@ -2,11 +2,15 @@ import { useState, useCallback, useEffect, useRef } from 'react';
 import type { Socket } from 'socket.io-client';
 import { useAuth } from '../../../context/AuthContext';
 
+export type ContentEncoding = 'text' | 'binary-base64';
+
 export interface FileSystemItem {
   id: string;
   name: string;
   type: 'FILE' | 'FOLDER';
   content: string | null;
+  contentEncoding?: ContentEncoding | null;
+  originalByteLength?: number | null;
   parentId: string | null;
   workspaceId: string;
   createdAt: string;
@@ -22,7 +26,7 @@ interface UseFileSystemReturn {
   expandedFolders: Set<string>;
   setExpandedFolders: React.Dispatch<React.SetStateAction<Set<string>>>;
   fetchFiles: () => Promise<void>;
-  createFile: (name: string, type: 'FILE' | 'FOLDER', parentId: string | null, content?: string) => Promise<FileSystemItem | null>;
+  createFile: (name: string, type: 'FILE' | 'FOLDER', parentId: string | null, content?: string, contentEncoding?: ContentEncoding) => Promise<FileSystemItem | null>;
   renameFile: (id: string, name: string) => Promise<void>;
   deleteFile: (id: string) => Promise<void>;
   saveFileContent: (fileId: string, content: string) => Promise<void>;
@@ -31,7 +35,7 @@ interface UseFileSystemReturn {
   setFiles: React.Dispatch<React.SetStateAction<FileSystemItem[]>>;
 }
 
-export function useFileSystem(workspaceId: string, socket?: Socket | null): UseFileSystemReturn {
+export function useFileSystem(workspaceId: string, socket?: Socket | null, getBuffers?: () => ReadonlyMap<string, string>): UseFileSystemReturn {
   const { apiClient } = useAuth();
   const [files, setFilesState] = useState<FileSystemItem[]>([]);
   const filesRef = useRef<FileSystemItem[]>([]);
@@ -92,6 +96,7 @@ export function useFileSystem(workspaceId: string, socket?: Socket | null): UseF
       if (!scope.active || fetchId !== fetchIdRef.current) return;
       if (res.data?.success === true && Array.isArray(res.data.data)) {
         const current = new Map(filesRef.current.map(item => [item.id, item]));
+        const buffers = getBuffers?.();
         const incoming = res.data.data as FileSystemItem[];
         const incomingIds = new Set(incoming.map(item => item.id));
         const merged = incoming
@@ -101,11 +106,11 @@ export function useFileSystem(workspaceId: string, socket?: Socket | null): UseF
             const cached = current.get(item.id);
             if (!cached) return item;
             const before = initial.get(item.id);
+            if (Date.parse(item.updatedAt) < Date.parse(cached.updatedAt)) return cached;
             return {
               ...item,
-              // The editor owns existing buffers. Tree refreshes must not
-              // replace an unsent edit with an older database snapshot.
-              content: cached.content,
+              // Only joined documents and in-flight edits outrank fresh listings.
+              content: buffers?.get(item.id) ?? (before?.content !== cached.content ? cached.content : item.content),
               name: before && cached.name !== before.name ? cached.name : item.name,
             };
           });
@@ -122,7 +127,7 @@ export function useFileSystem(workspaceId: string, socket?: Socket | null): UseF
     } finally {
       if (scope.active && fetchId === fetchIdRef.current) setFilesLoading(false);
     }
-  }, [workspaceId, apiClient, setFiles, removeMissingSelection]);
+  }, [workspaceId, apiClient, setFiles, removeMissingSelection, getBuffers]);
 
   useEffect(() => {
     if (!socket) return;
@@ -138,11 +143,16 @@ export function useFileSystem(workspaceId: string, socket?: Socket | null): UseF
     };
   }, [workspaceId, socket, fetchFiles]);
 
-  const createFile = useCallback(async (name: string, type: 'FILE' | 'FOLDER', parentId: string | null, content?: string): Promise<FileSystemItem | null> => {
+  const createFile = useCallback(async (name: string, type: 'FILE' | 'FOLDER', parentId: string | null, content?: string, contentEncoding?: ContentEncoding): Promise<FileSystemItem | null> => {
     const scope = scopeRef.current;
     if (!scope.active || scope.workspaceId !== workspaceId) return null;
     try {
-      const res = await apiClient.post(`/workspaces/${workspaceId}/files`, { name, type, parentId, content });
+      // Older servers silently discard unknown metadata on the plain create route.
+      const upload = type === 'FILE' && !!contentEncoding;
+      const res = await apiClient.post(`/workspaces/${workspaceId}/files${upload ? '/encoded' : ''}`, {
+        name, type, parentId, content,
+        contentEncoding: type === 'FILE' ? contentEncoding ?? 'text' : undefined,
+      });
       if (!scope.active) return null;
       if (res.data && res.data.success) {
         const newItem = res.data.data;
@@ -157,6 +167,9 @@ export function useFileSystem(workspaceId: string, socket?: Socket | null): UseF
         return newItem;
       }
     } catch (err: any) {
+      if (contentEncoding && err.response?.status === 404) {
+        throw new Error('This server does not support encoded uploads yet. Retry after the update completes.');
+      }
       console.error('Failed to create item:', err);
       throw new Error(err.response?.data?.error?.message || 'Failed to create item');
     }

@@ -1,9 +1,14 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Folder, File, FilePlus, FolderPlus, ChevronDown, ChevronRight,
   Edit2, Trash2, Upload, FolderUp, Download, Loader2
 } from 'lucide-react';
-import { FileSystemItem } from '../hooks/useFileSystem';
+import type { FileSystemItem } from '../hooks/useFileSystem';
+import {
+  droppedSources, fileSource, pickFolder, uploadEntries,
+  type CreateItem, type UploadResult, type UploadSource, type UploadTask,
+} from '../../../lib/workspaceUpload';
+import './ExplorerPanel.css';
 
 interface ExplorerPanelProps {
   files: FileSystemItem[];
@@ -13,7 +18,7 @@ interface ExplorerPanelProps {
   canModify: boolean;
   onSelectFile: (file: FileSystemItem) => void;
   onToggleFolder: (id: string) => void;
-  onCreateFile: (name: string, type: 'FILE' | 'FOLDER', parentId: string | null, content?: string) => Promise<any>;
+  onCreateFile: CreateItem;
   onRenameFile: (id: string, name: string) => void;
   onDeleteFile: (id: string) => void;
   onDownloadWorkspace?: () => void;
@@ -30,55 +35,46 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
   const [newItemType, setNewItemType] = useState<'FILE' | 'FOLDER' | null>(null);
   const [newItemParentId, setNewItemParentId] = useState<string | null>(null);
   const [newItemName, setNewItemName] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadResult, setUploadResult] = useState<UploadResult | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renamingName, setRenamingName] = useState('');
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const createInputRef = useRef<HTMLInputElement>(null);
+  const createTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const createRequestRef = useRef(false);
+  const uploadRequestRef = useRef(false);
+  const renameReturnRef = useRef<HTMLButtonElement | null>(null);
 
-  const isTextFile = (file: File) => {
-    const textExtensions = ['.txt', '.md', '.json', '.js', '.ts', '.tsx', '.jsx', '.html', '.css', '.scss', '.py', '.java', '.c', '.cpp', '.h', '.hpp', '.cs', '.go', '.rs', '.rb', '.php', '.sql', '.sh', '.yml', '.yaml', '.xml', '.env', '.gitignore'];
-    if (file.type.startsWith('text/')) return true;
-    if (file.name) {
-      const ext = file.name.substring(file.name.lastIndexOf('.')).toLowerCase();
-      if (textExtensions.includes(ext)) return true;
-    }
-    if (file.type && !file.type.startsWith('text/') && !file.type.includes('json') && !file.type.includes('javascript')) {
-      return false;
-    }
-    return true;
-  };
+  useEffect(() => {
+    if (newItemType && !creating) createInputRef.current?.focus();
+  }, [newItemType, newItemParentId, creating]);
 
-  const readFileContent = (file: File): Promise<string> => {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = (e) => resolve(e.target?.result as string);
-      reader.onerror = (e) => reject(e);
-      if (isTextFile(file)) {
-        reader.readAsText(file);
-      } else {
-        reader.readAsDataURL(file);
-      }
-    });
+  const runUpload = async (sources: (UploadSource | null)[], parentId: string | null, retry?: UploadTask) => {
+    if (!canModify || uploadRequestRef.current || (!sources.length && !retry)) return;
+    uploadRequestRef.current = true;
+    setUploading(true);
+    setUploadError(null);
+    if (!retry) setUploadResult(null);
+    try {
+      const next = await uploadEntries(sources, parentId, onCreateFile, retry ? uploadResult ?? undefined : undefined, retry);
+      setUploadResult(next);
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : 'Import failed. Try the upload again.');
+    } finally {
+      uploadRequestRef.current = false;
+      setUploading(false);
+    }
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const filesToUpload = e.target.files;
-    if (!filesToUpload) return;
-    
-    Array.from(filesToUpload).forEach(async (file) => {
-      try {
-        const text = await readFileContent(file);
-        const activeItem = files.find(f => f.id === activeFileId);
-        let parentId = null;
-        if (activeItem) {
-          parentId = activeItem.type === 'FOLDER' ? activeItem.id : activeItem.parentId;
-        }
-        await onCreateFile(file.name, 'FILE', parentId, text);
-      } catch (err) {
-        console.error(`Failed to upload ${file.name}:`, err);
-      }
-    });
-    
-    // Clear input so same files can be uploaded again if needed
+    const selected = e.target.files;
+    if (!selected || !canModify) return;
+    const sources = Array.from(selected, fileSource);
+    void runUpload(sources, getActiveFolderId());
     e.target.value = '';
   };
 
@@ -90,70 +86,22 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
     return null;
   };
 
-  const processDirectoryHandle = async (dirHandle: any, parentId: string | null) => {
-    try {
-      const newFolder = await onCreateFile(dirHandle.name, 'FOLDER', parentId);
-      if (!newFolder) return;
-
-      for await (const entry of dirHandle.values()) {
-        try {
-          if (entry.kind === 'file') {
-            const file = await entry.getFile();
-            const text = await readFileContent(file);
-            await onCreateFile(file.name, 'FILE', newFolder.id, text);
-          } else if (entry.kind === 'directory') {
-            await processDirectoryHandle(entry, newFolder.id);
-          }
-        } catch (err) {
-          console.error(`Failed to process entry ${entry.name}:`, err);
-        }
-      }
-    } catch (err) {
-      console.error(`Failed to create folder ${dirHandle.name}:`, err);
-    }
-  };
-
   const handleFolderUpload = async () => {
+    if (!canModify || uploadRequestRef.current) return;
+    const parentId = getActiveFolderId();
     try {
-      // showDirectoryPicker is not yet in the TS DOM lib across all targets.
-      // @ts-expect-error - File System Access API, not in the DOM typings here
-      const dirHandle = await window.showDirectoryPicker();
-      await processDirectoryHandle(dirHandle, getActiveFolderId());
+      const source = await pickFolder();
+      await runUpload([source], parentId);
     } catch (err) {
-      console.error('Folder upload cancelled or failed', err);
-    }
-  };
-
-  const processEntry = async (entry: any, parentId: string | null) => {
-    try {
-      if (entry.isFile) {
-        entry.file(async (file: File) => {
-          try {
-            const text = await readFileContent(file);
-            await onCreateFile(file.name, 'FILE', parentId, text);
-          } catch (err) {
-            console.error(`Failed to save file ${file.name}:`, err);
-          }
-        });
-      } else if (entry.isDirectory) {
-        const newFolder = await onCreateFile(entry.name, 'FOLDER', parentId);
-        if (!newFolder) return;
-        
-        const dirReader = entry.createReader();
-        dirReader.readEntries(async (entries: any[]) => {
-          for (const childEntry of entries) {
-            await processEntry(childEntry, newFolder.id);
-          }
-        });
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        setUploadError(err instanceof Error ? err.message : 'Could not open the folder.');
       }
-    } catch (err) {
-      console.error(`Failed to process entry ${entry.name}:`, err);
     }
   };
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
-    setIsDragging(true);
+    if (canModify && !uploadRequestRef.current) setIsDragging(true);
   };
 
   const handleDragLeave = (e: React.DragEvent) => {
@@ -161,32 +109,52 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
     setIsDragging(false);
   };
 
-  const handleDrop = async (e: React.DragEvent) => {
+  const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
-    
-    const items = e.dataTransfer.items;
-    if (!items) return;
-
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i].webkitGetAsEntry();
-      if (item) {
-        await processEntry(item, getActiveFolderId());
-      }
+    // Capture directory entries synchronously before the browser clears the
+    // drag data store, then enumerate all nested readEntries batches.
+    if (!canModify || uploadRequestRef.current) return;
+    try {
+      const sources = droppedSources(e.dataTransfer);
+      void runUpload(sources, getActiveFolderId());
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : 'Could not read the dropped files.');
     }
   };
 
-  const startCreate = (type: 'FILE' | 'FOLDER', parentId: string | null) => {
+  const startCreate = (type: 'FILE' | 'FOLDER', parentId: string | null, trigger: HTMLButtonElement) => {
+    if (createRequestRef.current) return;
+    if (parentId && !expandedFolders.has(parentId)) onToggleFolder(parentId);
+    createTriggerRef.current = trigger;
+    createInputRef.current?.focus();
+    setCreateError(null);
     setNewItemType(type);
     setNewItemParentId(parentId);
     setNewItemName('');
   };
 
-  const commitCreate = () => {
-    if (newItemName.trim() && newItemType) {
-      onCreateFile(newItemName.trim(), newItemType, newItemParentId);
-    }
+  const cancelCreate = () => {
     setNewItemType(null);
+    setCreateError(null);
+    createTriggerRef.current?.focus();
+  };
+
+  const commitCreate = async () => {
+    if (!canModify || createRequestRef.current || !newItemName.trim() || !newItemType) return;
+    createRequestRef.current = true;
+    setCreating(true);
+    try {
+      const item = await onCreateFile(newItemName.trim(), newItemType, newItemParentId);
+      if (!item) throw new Error('Could not create item.');
+      setNewItemType(null);
+      setCreateError(null);
+    } catch (error) {
+      setCreateError(error instanceof Error ? error.message : 'Could not create item.');
+    } finally {
+      createRequestRef.current = false;
+      setCreating(false);
+    }
   };
 
   const renderInlineInput = () => (
@@ -194,16 +162,23 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
       <div className="ide-tree-node-info">
         {newItemType === 'FILE' ? <File size={14} style={{ color: 'var(--ide-accent)' }} /> : <Folder size={14} style={{ color: 'var(--ide-warning)' }} />}
         <input
+          ref={createInputRef}
           className="ide-tree-inline-input"
+          aria-label={newItemType === 'FILE' ? 'New file name' : 'New folder name'}
           value={newItemName}
           onChange={e => setNewItemName(e.target.value)}
-          autoFocus
           placeholder={newItemType === 'FILE' ? 'file.txt' : 'folder_name'}
           onKeyDown={e => {
-            if (e.key === 'Enter') commitCreate();
-            if (e.key === 'Escape') setNewItemType(null);
+            if (e.nativeEvent.isComposing || creating) return;
+            if (e.key === 'Enter' || e.key === 'Escape') {
+              e.stopPropagation();
+              e.preventDefault();
+              if (e.key === 'Enter') void commitCreate();
+              else cancelCreate();
+            }
           }}
-          onBlur={() => setTimeout(() => setNewItemType(null), 150)}
+          readOnly={creating}
+          onBlur={() => { if (!createRequestRef.current) { setNewItemType(null); setCreateError(null); } }}
         />
       </div>
     </div>
@@ -221,9 +196,17 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
           <div
             className={`ide-tree-node ${isSelected ? 'selected' : ''}`}
             style={{ paddingLeft: `${depth * 16 + 8}px` }}
-            onClick={() => isFolder ? onToggleFolder(item.id) : onSelectFile(item)}
           >
-            <div className="ide-tree-node-info">
+            <button
+              type="button"
+              className="ide-tree-node-main"
+              aria-label={`${isFolder ? 'Folder' : 'File'} ${item.name}`}
+              aria-expanded={isFolder ? isExpanded : undefined}
+              aria-pressed={!isFolder ? isSelected : undefined}
+              hidden={renamingId === item.id}
+              title={item.name}
+              onClick={() => isFolder ? onToggleFolder(item.id) : onSelectFile(item)}
+            >
               {isFolder ? (
                 <>
                   {isExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
@@ -232,55 +215,64 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
               ) : (
                 <File size={14} style={{ color: 'var(--ide-accent)', marginLeft: 14 }} />
               )}
-              {renamingId === item.id ? (
-                <input
-                  className="ide-tree-inline-input"
-                  value={renamingName}
-                  onChange={e => setRenamingName(e.target.value)}
-                  autoFocus
-                  onClick={e => e.stopPropagation()}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter' && renamingName.trim()) {
-                      onRenameFile(item.id, renamingName.trim());
-                      setRenamingId(null);
-                    }
-                    if (e.key === 'Escape') setRenamingId(null);
-                  }}
-                  onBlur={() => setRenamingId(null)}
-                />
-              ) : (
-                <span className="ide-tree-node-name">{item.name}</span>
-              )}
-            </div>
+              <span className="ide-tree-node-name">{item.name}</span>
+            </button>
+            {canModify && renamingId === item.id && (
+              <input
+                className="ide-tree-inline-input"
+                aria-label={`Rename ${item.name}`}
+                value={renamingName}
+                onChange={e => setRenamingName(e.target.value)}
+                autoFocus
+                onKeyDown={e => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === 'Enter' && renamingName.trim()) {
+                    void Promise.resolve(onRenameFile(item.id, renamingName.trim()))
+                      .catch(error => setCreateError(error instanceof Error ? error.message : 'Could not rename item.'));
+                  } else if (e.key !== 'Escape') return;
+                  e.stopPropagation();
+                  e.preventDefault();
+                  setRenamingId(null);
+                  const trigger = renameReturnRef.current;
+                  queueMicrotask(() => trigger?.focus());
+                }}
+                onBlur={() => setRenamingId(null)}
+              />
+            )}
 
-            {(canModify || (!isFolder && onDownloadFile)) && renamingId !== item.id && (
-              <div className="ide-tree-node-actions" onClick={e => e.stopPropagation()}>
+            {(canModify || (!isFolder && onDownloadFile)) && (
+              <div className="ide-tree-node-actions" hidden={renamingId === item.id}>
                 {!isFolder && onDownloadFile && (
-                  <button type="button" className="ide-icon-btn" title={`Download ${item.name}`} aria-label={`Download ${item.name}`} disabled={!!downloading || filesLoading} onClick={() => onDownloadFile(item.id)}>
+                  <button type="button" className="ide-icon-btn" title={`Download ${item.name}`} aria-label={`Download ${item.name}`} disabled={!!downloading || filesLoading || uploading} onClick={() => onDownloadFile(item.id)}>
                     {downloading === item.id ? <Loader2 size={12} className="animate-spin" aria-hidden="true" /> : <Download size={12} aria-hidden="true" />}
                   </button>
                 )}
                 {canModify && isFolder && (
                   <>
-                    <button className="ide-icon-btn" title="New File" onClick={() => { onToggleFolder(item.id); startCreate('FILE', item.id); }}>
+                    <button type="button" className="ide-icon-btn" title="New File" aria-label={`New file in ${item.name}`} onClick={e => startCreate('FILE', item.id, e.currentTarget)}>
                       <FilePlus size={12} />
                     </button>
-                    <button className="ide-icon-btn" title="New Folder" onClick={() => { onToggleFolder(item.id); startCreate('FOLDER', item.id); }}>
+                    <button type="button" className="ide-icon-btn" title="New Folder" aria-label={`New folder in ${item.name}`} onClick={e => startCreate('FOLDER', item.id, e.currentTarget)}>
                       <FolderPlus size={12} />
                     </button>
                   </>
                 )}
-                {canModify && <button className="ide-icon-btn" title="Rename" onClick={() => { setRenamingId(item.id); setRenamingName(item.name); }}>
+                {canModify && <button type="button" className="ide-icon-btn" title="Rename" aria-label={`Rename ${item.name}`} onClick={e => {
+                  renameReturnRef.current = e.currentTarget;
+                  setCreateError(null);
+                  setRenamingId(item.id);
+                  setRenamingName(item.name);
+                }}>
                   <Edit2 size={12} />
                 </button>}
-                {canModify && <button className="ide-icon-btn danger" title="Delete" onClick={() => { if (window.confirm('Delete this item?')) onDeleteFile(item.id); }}>
+                {canModify && <button className="ide-icon-btn danger" title="Delete" aria-label={`Delete ${item.name}`} onClick={() => { if (window.confirm('Delete this item?')) onDeleteFile(item.id); }}>
                   <Trash2 size={12} />
                 </button>}
               </div>
             )}
           </div>
 
-          {isFolder && isExpanded && newItemType && newItemParentId === item.id && (
+          {canModify && isFolder && isExpanded && newItemType && newItemParentId === item.id && (
             <div style={{ paddingLeft: `${(depth + 1) * 16 + 8}px` }}>
               {renderInlineInput()}
             </div>
@@ -297,32 +289,33 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
         <span className="ide-sidebar-title">Explorer</span>
         <div className="ide-sidebar-actions">
           {canModify && <>
-            <button className="ide-icon-btn" title="New File" onClick={() => startCreate('FILE', null)}>
+            <button className="ide-icon-btn" title="New File" onClick={e => startCreate('FILE', null, e.currentTarget)}>
               <FilePlus size={14} />
             </button>
-            <button className="ide-icon-btn" title="New Folder" onClick={() => startCreate('FOLDER', null)}>
+            <button className="ide-icon-btn" title="New Folder" onClick={e => startCreate('FOLDER', null, e.currentTarget)}>
               <FolderPlus size={14} />
             </button>
-            <button className="ide-icon-btn" title="Upload Files" onClick={() => fileInputRef.current?.click()}>
+            <button className="ide-icon-btn" title="Upload Files" disabled={uploading} onClick={() => fileInputRef.current?.click()}>
               <Upload size={14} />
             </button>
-            <button className="ide-icon-btn" title="Upload Folder" onClick={handleFolderUpload}>
+            <button className="ide-icon-btn" title="Upload Folder" disabled={uploading} onClick={handleFolderUpload}>
               <FolderUp size={14} />
             </button>
           </>}
-          {onDownloadWorkspace && <button type="button" className="ide-icon-btn" title="Download workspace ZIP, including current editor changes" aria-label="Download workspace ZIP" disabled={!!downloading || filesLoading} onClick={onDownloadWorkspace}>
+          {onDownloadWorkspace && <button type="button" className="ide-icon-btn" title="Download workspace ZIP, including current editor changes" aria-label="Download workspace ZIP" disabled={!!downloading || filesLoading || uploading} onClick={onDownloadWorkspace}>
             {downloading === 'workspace' ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <Download size={14} aria-hidden="true" />}
           </button>}
         </div>
       </div>
-      <input 
-        type="file" 
-        multiple 
-        ref={fileInputRef} 
-        style={{ display: 'none' }} 
-        onChange={handleFileUpload} 
+      <input
+        type="file"
+        multiple
+        ref={fileInputRef}
+        hidden
+        disabled={!canModify || uploading}
+        onChange={handleFileUpload}
       />
-      <div 
+      <div
         className="ide-sidebar-body"
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
@@ -332,11 +325,38 @@ export const ExplorerPanel: React.FC<ExplorerPanelProps> = ({
           backgroundColor: isDragging ? 'var(--ide-hover)' : 'transparent'
         }}
       >
-        {filesLoading ? (
+        {(uploading || uploadResult || uploadError || createError) && (
+          <div className="ide-upload-status" role={uploadResult?.failures.length || uploadError || createError ? 'alert' : 'status'} aria-live="polite">
+            {uploading ? <div>Importing files…</div> : null}
+            {uploadResult && !uploading && (
+              <div>
+                Imported {uploadResult.completed} item{uploadResult.completed === 1 ? '' : 's'}.
+                {uploadResult.skipped > 0 ? ` Skipped ${uploadResult.skipped} unsupported item${uploadResult.skipped === 1 ? '' : 's'}.` : ''}
+                {uploadResult.failures.length > 0 ? ` ${uploadResult.failures.length} failed.` : ''}
+              </div>
+            )}
+            {createError && <div>{createError}</div>}
+            {uploadError && <div>{uploadError}</div>}
+            {uploadResult?.failures.map(({ task, message }, index) => (
+              <div className="ide-upload-failure" key={task.path + index}>
+                <span>{task.path}: {message}</span>
+                <button type="button" className="ide-upload-retry" aria-label={`Retry ${task.path}`} disabled={uploading || !canModify} onClick={() => void runUpload([], task.parentId, task)}>
+                  Retry
+                </button>
+              </div>
+            ))}
+            {!uploading && <button type="button" className="ide-upload-retry" onClick={() => {
+              setUploadResult(null);
+              setUploadError(null);
+              setCreateError(null);
+            }}>Dismiss</button>}
+          </div>
+        )}
+        {filesLoading && !files.length && !newItemType ? (
           <div className="ide-tree-empty">Loading files...</div>
         ) : (
           <>
-            {newItemType && newItemParentId === null && renderInlineInput()}
+            {canModify && newItemType && newItemParentId === null && renderInlineInput()}
             {files.length === 0 && !newItemType ? (
               <div className="ide-tree-empty">
                 No files yet. Create a file to start coding.

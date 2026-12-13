@@ -62,44 +62,44 @@ Collaborative-Code-editor/
 ## ⚙️ Quick Start
 
 ### 1. Prerequisites
-- Node.js (v18+)
-- npm (v9+)
+- Node.js 20.19+, 22.12+, or 24+. The repository's pinned development version is in `.nvmrc`.
+- npm 10 or newer (the lockfile was generated with npm 11)
 - Docker Desktop (Optional, for database)
 
-### 2. Environment Configurations
-Configure the backend server environment variables by creating `.env` at the root of the project:
+### 2. Configure the environment
+Copy the root example file and replace the two JWT placeholders with independent secrets of at least 32 characters:
 
-```env
-PORT=3000
-NODE_ENV=development
-DATABASE_URL="postgresql://postgres:postgres@localhost:5432/syncscript?schema=public"
-
-# JWT Secrets. Both are required and must be at least 32 characters.
-# Generate with: openssl rand -base64 48
-JWT_ACCESS_SECRET=your_super_secret_access_token_key_here
-JWT_REFRESH_SECRET=your_super_secret_refresh_token_key_here
-JWT_ACCESS_EXPIRY=15m
-JWT_REFRESH_EXPIRY=7d
-
-# Comma-separated allowlist of browser origins. Required in production.
-CORS_ORIGINS=http://localhost:5173
-```
-
-### 3. Install Dependencies
-Run the command below in the project root to install workspace packages:
 ```bash
-npm install
+cp .env.example .env
+openssl rand -base64 48
 ```
 
-### 4. Database Setup & Prisma Client Generation
-Generate the Prisma ORM typescript interfaces:
+On PowerShell, use `Copy-Item .env.example .env` instead of `cp`.
+
+The local PostgreSQL database is named `collab_editor` in both `.env.example` and Docker Compose. Start PostgreSQL with:
+
+```bash
+docker compose up -d postgres
+```
+
+Prisma commands load the root `.env`. They prefer `DIRECT_URL` when set and otherwise use `DATABASE_URL`. Before running a migration, check the database name in the selected URL so it points to the intended database. The local example targets `collab_editor`. Prisma validates the PostgreSQL URL, database name, and supported `public` schema before CLI commands run.
+
+### 3. Install dependencies
+Install the locked workspace dependencies from the repository root:
+```bash
+npm ci
+```
+
+### 4. Prepare the database
+Generate Prisma Client:
 ```bash
 npm run db:generate --workspace=apps/server
 ```
-If you have a local PostgreSQL database running, execute migrations:
+Apply the committed migrations to the selected local database:
 ```bash
 npm run db:migrate --workspace=apps/server
 ```
+`db:migrate` uses Prisma's development migration workflow. For deployment, use the guarded `db:deploy` command documented in [database deployment](docs/database-deployment.md).
 
 ### 5. Running the Project Locally
 Start both the React client and the Express backend simultaneously in development mode:
@@ -113,6 +113,17 @@ npm run dev
 ---
 
 ## 🚀 Deployment Notes
+
+Vite reads frontend settings from `apps/web/.env.local` or the build environment.
+The repository root `.env` is for the API and Prisma. Development uses port 3000
+by default. Only use public values in `VITE_*` settings.
+
+On Vercel set `VITE_WS_URL=https://parthg0106-syncscript-api.hf.space` for both
+Production and Preview. Vercel builds require this setting because the HTTP
+rewrite does not host WebSockets. `VITE_API_URL` defaults to `/api` through
+the rewrite. Rebuild after changing these settings. Other production hosts
+default to same-origin `/api` and Socket.IO and must proxy both or provide
+their own URLs.
 
 The API is deployed as a Docker Space on Hugging Face. Two values must agree or the
 Space will start successfully and still be killed as unhealthy, because Hugging Face

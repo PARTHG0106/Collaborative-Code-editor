@@ -32,10 +32,7 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 // Create custom Axios client for authenticated API requests.
-// NOTE: import.meta.env is substituted at BUILD time. If VITE_API_URL is not
-// set in the deploying platform's environment, this fallback is compiled into
-// the bundle and every visitor's browser will try to call their own machine.
-const VITE_API_URL = (import.meta as any).env?.VITE_API_URL || 'http://localhost:3000/api';
+const VITE_API_URL = import.meta.env.VITE_API_URL?.trim() || (import.meta.env.DEV ? 'http://localhost:3000/api' : '/api');
 
 /** How long a cold start is allowed to look silent before we explain it. */
 const WAKING_NOTICE_DELAY_MS = 3000;

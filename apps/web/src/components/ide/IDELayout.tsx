@@ -86,6 +86,9 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
 
   // Workspace data
   const [workspace, setWorkspace] = useState<WorkspaceDetails | null>(null);
+  useEffect(() => {
+    if (workspace?.name) document.title = `${workspace.name} · SyncScript`;
+  }, [workspace?.name]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
@@ -93,6 +96,15 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
   // UI state
   const [activity, setActivity] = useState<ActivityType>('explorer');
   const [sidebarVisible, setSidebarVisible] = useState(true);
+  const sidebarRef = useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    const panel = sidebarRef.current;
+    if (!panel) return;
+    if (!sidebarVisible && panel.contains(document.activeElement)) {
+      document.getElementById(`activity-${activity}`)?.focus();
+    }
+    panel.toggleAttribute('inert', !sidebarVisible);
+  }, [activity, sidebarVisible, loading]);
   const [rightPanelOpen, setRightPanelOpen] = useState(() => window.innerWidth > 1024);
   const [chatTabVisible, setChatTabVisible] = useState(true);
   const [quickOpen, setQuickOpen] = useState(false);
@@ -109,6 +121,7 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
   // Execution state
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [isExecuting, setIsExecuting] = useState(false);
+  const [isStopping, setIsStopping] = useState(false);
   const [executionTarget, setExecutionTarget] = useState<ExecutionTarget | null>(null);
   const [runTarget, setRunTarget] = useState<'auto' | ExecutionTarget>('auto');
   const [agentConnected, setAgentConnected] = useState(false);
@@ -185,25 +198,30 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
     remoteExecutionRef.current = null;
     orchestratorRef.current.cancel();
     setIsExecuting(false);
+    setIsStopping(false);
     setExecutionTarget(null);
   }, [ws.socket, workspaceId]);
-  const fs = useFileSystem(workspaceId, ws.socket);
+  const buffersRef = useRef<() => ReadonlyMap<string, string>>(() => new Map());
+  const getBuffers = useCallback(() => buffersRef.current(), []);
+  const fs = useFileSystem(workspaceId, ws.socket, getBuffers);
   const activeFile = fs.files.find(file => file.id === fs.activeFileId);
+  const isBinary = activeFile?.contentEncoding === 'binary-base64';
   const canModify = !!workspace && workspace.currentUserRole !== 'VIEWER';
   const activeFileIdRef = useRef(fs.activeFileId);
   activeFileIdRef.current = fs.activeFileId;
   const editorSourceRef = useRef(activeFile?.content ?? '');
-  const collaboration = useCollaborativeFiles(ws.socket, fs.activeFileId, activeFile?.content ?? '', (fileId, content) => {
+  const collaboration = useCollaborativeFiles(ws.socket, isBinary ? null : fs.activeFileId, isBinary ? '' : activeFile?.content ?? '', (fileId, content) => {
     if (fileId === activeFileIdRef.current) editorSourceRef.current = content;
     fs.setFiles(files => files.map(file => file.id === fileId && file.content !== content ? { ...file, content } : file));
   });
+  buffersRef.current = collaboration.getDownloadContents;
   const downloads = useWorkspaceDownloads(workspaceId, workspace?.name || 'workspace', collaboration.getDownloadContents);
   const editorContent = collaboration.content;
   editorSourceRef.current = editorContent;
   const notebook = useNotebook({
     fileId: fs.activeFileId,
     content: editorContent,
-    enabled: getLanguage(activeFile?.name ?? '') === 'jupyter' && preview?.fileId !== fs.activeFileId,
+    enabled: !isBinary && getLanguage(activeFile?.name ?? '') === 'jupyter' && preview?.fileId !== fs.activeFileId,
     writable: canModify && collaboration.ready,
     onChange: collaboration.replaceContent,
   });
@@ -334,7 +352,10 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
     if (sessionReady) saveNavigation(JSON.parse(openFileIdsKey), fs.activeFileId, JSON.parse(expandedFolderIdsKey));
   }, [sessionReady, openFileIdsKey, fs.activeFileId, expandedFolderIdsKey, saveNavigation]);
 
+  const snapshotRequest = useRef(0);
   useEffect(() => {
+    snapshotRequest.current++;
+    setActionLoading(false);
     setPreview(null);
     setVersions([]);
     decorationsRef.current.clear();
@@ -406,14 +427,17 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
 
   // Fetch versions when snapshots panel is active
   const fetchVersions = useCallback(async () => {
-    if (!fs.activeFileId) return;
+    if (!fs.activeFileId || isBinary) {
+      setVersionsLoading(false);
+      return;
+    }
     const fileId = fs.activeFileId;
     setVersionsLoading(true);
     try {
       const res = await apiClient.get(`/workspaces/${workspaceId}/files/${fileId}/versions`);
       if (activeFileIdRef.current === fileId && res.data?.success) setVersions(res.data.data);
     } catch { setError('Could not load snapshots. Reopen the Snapshots panel to try again.'); } finally { if (activeFileIdRef.current === fileId) setVersionsLoading(false); }
-  }, [fs.activeFileId, workspaceId, apiClient]);
+  }, [fs.activeFileId, isBinary, workspaceId, apiClient]);
 
   useEffect(() => { if (activity === 'snapshots') fetchVersions(); }, [activity, fs.activeFileId, fetchVersions]);
 
@@ -505,7 +529,7 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
   };
 
   const handleCreateSnapshot = async () => {
-    if (!fs.activeFileId || !canModify || collaboration.saveStatus !== 'saved') return;
+    if (!fs.activeFileId || isBinary || !canModify || !collaboration.ready || collaboration.saveStatus !== 'saved') return;
     const fileId = fs.activeFileId;
     setActionLoading(true);
     try {
@@ -517,28 +541,51 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
   const handlePreviewVersion = async (versionId: string) => {
     if (!fs.activeFileId) return;
     const fileId = fs.activeFileId;
+    const request = ++snapshotRequest.current;
     setActionLoading(true);
     try {
       const res = await apiClient.get('/workspaces/' + workspaceId + '/files/' + fileId + '/versions/' + versionId);
-      if (res.data?.success) setPreview({ fileId, content: res.data.data.content });
-    } catch { setError('Failed to load snapshot'); } finally { setActionLoading(false); }
+      if (request === snapshotRequest.current && activeFileIdRef.current === fileId && res.data?.success) {
+        setPreview({ fileId, content: res.data.data.content });
+      }
+    } catch {
+      if (request === snapshotRequest.current) setError('Failed to load snapshot');
+    } finally {
+      if (request === snapshotRequest.current) setActionLoading(false);
+    }
   };
 
   const handleRestoreVersion = async (versionId: string) => {
-    if (!fs.activeFileId || !canModify || !collaboration.ready) return;
+    if (!fs.activeFileId || !canModify || !collaboration.ready || collaboration.saveStatus !== 'saved' || actionLoading) return;
     const fileId = fs.activeFileId;
+    const { version, content } = collaboration;
+    if (!window.confirm(`Replace the current contents of ${activeFile?.name} with this snapshot? A copy will be available to download.`)) return;
+    const request = ++snapshotRequest.current;
+    setError(null);
     setActionLoading(true);
     try {
       const res = await apiClient.get('/workspaces/' + workspaceId + '/files/' + fileId + '/versions/' + versionId);
-      if (res.data?.success) {
-        collaboration.replaceContent(fileId, res.data.data.content);
-        setPreview(null);
+      if (request !== snapshotRequest.current || activeFileIdRef.current !== fileId) return;
+      if (!res.data?.success || typeof res.data.data?.content !== 'string') throw new Error();
+      // Earlier servers accept edit_file but ignore the restore precondition.
+      if (!res.data.currentRevision) {
+        setError('Restore cancelled. This server does not yet support revision checks. Retry after the update completes.');
+        return;
       }
-    } catch { setError('Failed to restore snapshot'); } finally { setActionLoading(false); }
+      if (!collaboration.restoreSnapshot(fileId, version, content, res.data.data.content)) {
+        setError('Restore cancelled. The file or connection changed. Review the current file and try again.');
+        return;
+      }
+      setPreview(null);
+    } catch {
+      if (request === snapshotRequest.current) setError('Failed to restore snapshot');
+    } finally {
+      if (request === snapshotRequest.current) setActionLoading(false);
+    }
   };
 
   const handleRunCode = async () => {
-    if (!fs.activeFileId || isExecuting || remoteExecutionRef.current) return;
+    if (!fs.activeFileId || isBinary || preview?.fileId === fs.activeFileId || isExecuting || remoteExecutionRef.current) return;
     const file = fs.files.find(f => f.id === fs.activeFileId);
     if (!file) return;
     const attempt = ++executionAttemptRef.current;
@@ -576,19 +623,24 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
       {
         onStdout: (data) => terminalManagerRef.current?.writeStdout(data),
         onStderr: (data) => terminalManagerRef.current?.writeStderr(data),
-        onExit: (code) => {
+        onExit: (code, status) => {
           setIsExecuting(false);
+          setIsStopping(false);
           setExecutionTarget(null);
-          const color = code === 0 ? '\x1b[32m' : '\x1b[31m';
-          terminalManagerRef.current?.writeStdout(
-            `\r\n${color}[Process exited with code ${code}]\x1b[0m\r\n`
-          );
+          if (status === 'unconfirmed') {
+            terminalManagerRef.current?.writeStderr('\r\n[Process exit was not confirmed]\r\n');
+          } else if (code === 130) {
+            terminalManagerRef.current?.writeStdout('\r\n\x1b[33m[Execution stopped]\x1b[0m\r\n');
+          } else {
+            const color = code === 0 ? '\x1b[32m' : '\x1b[31m';
+            terminalManagerRef.current?.writeStdout(
+              `\r\n${color}[Process exited with code ${code}]\x1b[0m\r\n`
+            );
+          }
         },
       },
       // Agent executor
-      agentRef.current.isConnected()
-        ? (lang, code, cb) => agentRef.current.execute(lang, code, cb)
-        : undefined,
+      (lang, code, cb) => agentRef.current.execute(lang, code, cb),
       // Remote executor
       async (lang, code, cb, target) => {
         if (!ws.socket?.connected) {
@@ -614,16 +666,24 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
         orchestratorRef.current.setRemoteInputHandler(input => remoteExecutionRef.current?.sendInput(input));
         execution.start();
       },
-      target
+      target,
+      target === 'local-agent' ? () => agentRef.current.kill() : undefined
     );
   };
 
   const handleStopCode = () => {
     if (remoteExecutionRef.current) {
+      setIsStopping(true);
       remoteExecutionRef.current.cancel();
       return;
     }
     executionAttemptRef.current++;
+    const target = orchestratorRef.current.getCurrentTarget();
+    if (target === 'local-agent') {
+      setIsStopping(true);
+      orchestratorRef.current.cancel();
+      return;
+    }
     orchestratorRef.current.cancel();
     setIsExecuting(false);
     setExecutionTarget(null);
@@ -636,6 +696,7 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
 
   const isOwner = workspace.currentUserRole === 'OWNER';
   const editorLang = activeFile ? getLanguage(activeFile.name) : 'plaintext';
+  const previewing = preview?.fileId === fs.activeFileId;
 
   return (
     <div className={`ide-root ${theme === 'dark' ? 'ide-dark' : ''}`}>
@@ -658,8 +719,12 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
         <span>{downloads.downloading ? 'Preparing download with current editor changes…' : downloads.error || downloads.notice}</span>
         {!downloads.downloading && <button type="button" className="ide-icon-btn" aria-label="Dismiss download message" onClick={downloads.dismissFeedback}><X size={14} aria-hidden="true" /></button>}
       </div>}
+      {collaboration.failedSaves.map(({ fileId, ready }) => <div key={fileId} role="alert" className="ide-download-notice error">
+        <span>Changes have not been saved in {fs.files.find(file => file.id === fileId)?.name || 'this file'}. Keep this workspace open.</span>
+        <button type="button" className="ide-btn" disabled={!ready} onClick={() => collaboration.saveFile(fileId)}>Retry save</button>
+      </div>)}
       {collaboration.recoveries.map(draft => <div role="alert" key={`${draft.fileId}-${draft.id}`} style={{ padding: 8 }}>
-        An unsynced copy was preserved. Download it to keep your changes.
+        A copy of {fs.files.find(file => file.id === draft.fileId)?.name || 'your file'} was preserved. Download it to keep your changes.
         <button className="ide-btn" onClick={() => {
           const url = URL.createObjectURL(new Blob([draft.content], { type: 'text/plain' }));
           const link = document.createElement('a'); link.href = url;
@@ -673,8 +738,8 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
       <div className="ide-body">
         <ActivityBar active={activity} onSelect={handleActivity} sidebarVisible={sidebarVisible} />
 
-        <div className={`ide-sidebar ${!sidebarVisible ? 'collapsed' : 'mobile-open'}`}>
-          {activity === 'explorer' && (
+        <div ref={sidebarRef} id="workspace-sidebar" role="region" aria-labelledby={`activity-${activity}`} className={`ide-sidebar ${!sidebarVisible ? 'collapsed' : 'mobile-open'}`}>
+          <div style={{ display: activity === 'explorer' ? 'contents' : 'none' }}>
             <ExplorerPanel
               files={fs.files} filesLoading={fs.filesLoading} activeFileId={fs.activeFileId}
               expandedFolders={fs.expandedFolders} canModify={canModify}
@@ -683,13 +748,17 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
                 foldersTouchedRef.current = true;
                 fs.setExpandedFolders(prev => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
               }}
-              onCreateFile={(name, type, parentId, content) => fs.createFile(name, type, parentId, content).then(item => { if (item && type === 'FILE') selectFile(item); return item; })}
+              onCreateFile={async (name, type, parentId, content, contentEncoding) => {
+                const item = await fs.createFile(name, type, parentId, content, contentEncoding);
+                if (item && type === 'FILE' && !contentEncoding) selectFile(item);
+                return item;
+              }}
               onRenameFile={fs.renameFile} onDeleteFile={fs.deleteFile}
               onDownloadWorkspace={() => void downloads.downloadWorkspace()}
               onDownloadFile={id => void downloads.downloadFile(id)}
               downloading={downloads.downloading}
             />
-          )}
+          </div>
           {activity === 'search' && <SearchPanel files={fs.files} onOpenFile={selectFile} />}
           {activity === 'collaborators' && (
             <CollaboratorsPanel
@@ -698,15 +767,17 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
               onInvite={handleInvite} onChangeRole={handleRoleChange} onRemoveMember={handleRemoveMember}
             />
           )}
-          {activity === 'snapshots' && (
+          {activity === 'snapshots' && (isBinary ? (
+            <div className="ide-tree-empty">Snapshots are unavailable for read-only binary files.</div>
+          ) : (
             <SnapshotsPanel
               activeFileId={fs.activeFileId} activeFileName={activeFile?.name || null}
-              versions={versions} loading={versionsLoading} actionLoading={actionLoading || !canModify || !collaboration.ready || collaboration.saveStatus !== 'saved'}
+              versions={versions} loading={versionsLoading} actionLoading={actionLoading || isBinary || !canModify || !collaboration.ready || collaboration.saveStatus !== 'saved'}
               onCreateSnapshot={handleCreateSnapshot}
               onPreview={handlePreviewVersion}
               onRestore={handleRestoreVersion}
             />
-          )}
+          ))}
           {activity === 'settings' && (
             <SettingsPanel
               workspace={workspace} isOwner={isOwner} canModify={canModify}
@@ -731,6 +802,7 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
                   <button className="ide-tab-select" aria-pressed={fs.activeFileId === tab.id} title={getFilePath(tab, fs.files)} onClick={() => selectFile(tab)}>
                   <File size={12} style={{ color: 'var(--ide-accent)', flexShrink: 0 }} />
                   {tab.name}
+                  {collaboration.failedSaves.some(failure => failure.fileId === tab.id) && <span title="Save failed" aria-label="Save failed" role="img">⚠</span>}
                   </button>
                   <button className="ide-tab-close" aria-label={`Close ${tab.name}`} onClick={() => closeTab(tab.id)}>
                     <X size={10} />
@@ -748,7 +820,7 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
                   onChange={(e) => setRunTarget(e.target.value as any)}
                   className="ide-btn"
                   style={{ height: '24px', padding: '0 6px', fontSize: '11px', outline: 'none', appearance: 'menulist', backgroundColor: 'var(--ide-bg-light, #2e2e2e)', color: 'var(--ide-fg, #e0e0e0)' }}
-                  disabled={!fs.activeFileId || editorLang === 'jupyter'}
+                  disabled={!fs.activeFileId || isBinary || previewing || editorLang === 'jupyter'}
                 >
                   <option style={{ backgroundColor: '#2e2e2e', color: '#e0e0e0' }} value="auto">Auto Select</option>
                   <option style={{ backgroundColor: '#2e2e2e', color: '#e0e0e0' }} value="browser">🌐 Browser</option>
@@ -760,19 +832,21 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
               {isExecuting ? (
                 <button 
                   className="ide-btn" 
-                  style={{ height: '24px', padding: '0 12px', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', background: 'var(--ide-danger)', color: '#fff' }}
+                  style={{ height: '24px', padding: '0 12px', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px' }}
+                  data-action="stop"
+                  disabled={isStopping}
                   onClick={handleStopCode}
                 >
                   <Square size={10} fill="currentColor" />
-                  Stop
+                  {isStopping ? 'Stopping…' : 'Stop'}
                 </button>
               ) : (
                 <button 
                   className="ide-btn" 
                   style={{ height: '24px', padding: '0 12px', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', opacity: editorLang === 'jupyter' ? 0.5 : 1 }}
                   onClick={handleRunCode}
-                  disabled={!fs.activeFileId || editorLang === 'jupyter'}
-                  title={editorLang === 'jupyter' ? "Run cells individually in the notebook" : undefined}
+                  disabled={!fs.activeFileId || isBinary || previewing || editorLang === 'jupyter'}
+                  title={previewing ? 'Return to editing to run the current file' : editorLang === 'jupyter' ? "Run cells individually in the notebook" : undefined}
                 >
                   <Play size={12} />
                   Run
@@ -784,9 +858,16 @@ const IDEInner: React.FC<{ workspaceId: string; onBack: () => void }> = ({ works
           {/* Editor */}
           {fs.activeFileId && activeFile ? (
             <div className="ide-editor-body">
-              {preview?.fileId === fs.activeFileId ? (
+              {isBinary ? (
+                <div className="ide-welcome">
+                  <File size={32} aria-hidden="true" />
+                  <h3>{activeFile.name}</h3>
+                  <p>Binary files are read-only. Download this file to open it on your device.</p>
+                  <button type="button" className="ide-btn primary" disabled={!!downloads.downloading} onClick={() => void downloads.downloadFile(activeFile.id)}>Download file</button>
+                </div>
+              ) : preview?.fileId === fs.activeFileId ? (
                 <>
-                  <div style={{ padding: 8 }}>Snapshot preview <button className="ide-btn" onClick={() => setPreview(null)}>Back to editing</button></div>
+                  <div style={{ padding: 8 }}>Snapshot preview · Return to editing to run the current file. <button className="ide-btn" onClick={() => setPreview(null)}>Back to editing</button></div>
                   <Editor key={'preview-' + preview.fileId} height="100%" language={editorLang} theme={theme === 'dark' ? 'vs-dark' : 'vs'} value={preview.content} options={{ readOnly: true }} />
                 </>
               ) : editorLang === 'jupyter' ? (

@@ -91,6 +91,45 @@ afterEach(async () => {
 });
 
 describe('collaboration socket sessions', () => {
+  it('keeps binary bytes out of collaborative text sessions', async () => {
+    row.contentEncoding = 'binary-base64';
+    const a = await client();
+    const denied = event(a, 'authz_error');
+    a.emit('join_file', { fileId });
+    expect(await denied).toMatchObject({ fileId, event: 'join_file', message: 'Binary files are read-only' });
+    expect(getActiveFileContent(fileId)).toBeUndefined();
+  });
+
+  it('reports the failed save revision and confirms a retry for that file', async () => {
+    const a = await client();
+    await join(a);
+    await edit(a, 0, 6, 6, 0, '!');
+    vi.mocked(prisma.fileSystemItem.update).mockRejectedValueOnce(new Error('write failed'));
+    const failed = event(a, 'file_save_error');
+    a.emit('save_file', { fileId });
+    expect(await failed).toMatchObject({ fileId, version: 1 });
+    const saved = event(a, 'file_saved');
+    a.emit('save_file', { fileId });
+    expect(await saved).toMatchObject({ fileId, version: 1 });
+    expect(row.content).toBe('abcdef!');
+  });
+
+  it('rejects stale restores and accepts a newly confirmed restore exactly once', async () => {
+    const a = await client();
+    const b = await client();
+    await Promise.all([join(a), join(b)]);
+    await edit(a, 0, 6, 6, 0, '!');
+    const rejected = event(b, 'file_resync');
+    b.emit('edit_file', { fileId, baseVersion: 0, restoreVersion: 0, operation: [-6, 'old'] });
+    expect(await rejected).toMatchObject({ content: 'abcdef!', conflict: true, version: 1 });
+    const request = { fileId, baseVersion: 1, restoreVersion: 1, operation: [-7, 'old'], editId: 'restore' };
+    for (let i = 0; i < 2; i++) {
+      const ack = event(b, 'file_edit_ack');
+      b.emit('edit_file', request);
+      expect(await ack).toMatchObject({ content: 'old', version: 2 });
+    }
+  });
+
   it('allows viewers to chat and acknowledges only after the message is saved', async () => {
     vi.mocked(prisma.workspaceMember.findUnique).mockResolvedValue({ role: 'VIEWER' } as any);
     const a = await client();

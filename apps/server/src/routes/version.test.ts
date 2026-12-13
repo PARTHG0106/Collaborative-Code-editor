@@ -48,6 +48,18 @@ describe('Workspace File Version Routes', () => {
 
   afterEach(() => forgetActiveFiles(['file-1']));
 
+  it.each(['', '/v-1/restore'])('keeps binary files out of snapshot writes at versions%s', async suffix => {
+    vi.mocked(prisma.workspaceMember.findUnique).mockResolvedValue({ role: 'EDITOR' } as any);
+    vi.mocked(prisma.fileSystemItem.findUnique).mockResolvedValue({
+      id: 'file-1', workspaceId: 'ws-123', type: 'FILE', contentEncoding: 'binary-base64',
+    } as any);
+    const response = await request(app).post('/api/workspaces/ws-123/files/file-1/versions' + suffix)
+      .set('Authorization', `Bearer ${accessToken}`);
+    expect(response.status).toBe(409);
+    expect(prisma.fileVersion.create).not.toHaveBeenCalled();
+    expect(prisma.fileSystemItem.update).not.toHaveBeenCalled();
+  });
+
   describe('GET /api/workspaces/:workspaceId/files/:fileId/versions', () => {
     it('should return 401 if unauthorized', async () => {
       const res = await request(app).get('/api/workspaces/ws-123/files/file-1/versions');
@@ -159,6 +171,21 @@ describe('Workspace File Version Routes', () => {
       expect(prisma.fileSystemItem.update).not.toHaveBeenCalled();
     });
 
+    it('rejects a missing or outdated preview revision without writing', async () => {
+      vi.mocked(prisma.workspaceMember.findUnique).mockResolvedValue({ role: 'EDITOR' } as any);
+      const file = { id: 'file-1', workspaceId: 'ws-123', type: 'FILE', content: 'first' };
+      vi.mocked(prisma.fileSystemItem.findUnique).mockResolvedValue(file as any);
+      vi.mocked(prisma.fileVersion.findUnique).mockResolvedValue({ id: 'v-1', fileId: file.id, content: 'old' } as any);
+      const url = '/api/workspaces/ws-123/files/file-1/versions/v-1';
+      const auth = `Bearer ${accessToken}`;
+      await request(app).post(url + '/restore').set('Authorization', auth).expect(428);
+      const preview = await request(app).get(url).set('Authorization', auth).expect(200);
+      file.content = 'saved by a collaborator';
+      await request(app).post(url + '/restore').set('Authorization', auth)
+        .send({ currentRevision: preview.body.currentRevision }).expect(409);
+      expect(prisma.fileSystemItem.update).not.toHaveBeenCalled();
+    });
+
     it('should restore version content back to file', async () => {
       vi.mocked(prisma.workspaceMember.findUnique).mockResolvedValue({
         id: 'member-1',
@@ -182,11 +209,14 @@ describe('Workspace File Version Routes', () => {
         content: 'restored code content',
       } as any);
 
-      const res = await request(app)
-        .post('/api/workspaces/ws-123/files/file-1/versions/v-1/restore')
-        .set('Authorization', `Bearer ${accessToken}`);
-
+      const url = '/api/workspaces/ws-123/files/file-1/versions/v-1';
+      const auth = `Bearer ${accessToken}`;
+      const preview = await request(app).get(url).set('Authorization', auth).expect(200);
+      const body = { currentRevision: preview.body.currentRevision };
+      const res = await request(app).post(url + '/restore').set('Authorization', auth).send(body);
       expect(res.status).toBe(200);
+      await request(app).post(url + '/restore').set('Authorization', auth).send(body).expect(409);
+      expect(prisma.fileSystemItem.update).toHaveBeenCalledTimes(1);
       expect(res.body.success).toBe(true);
       expect(res.body.data.content).toBe('restored code content');
     });

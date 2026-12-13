@@ -13,6 +13,15 @@ vi.mock('./runtimeProvisioner.js', async importOriginal => ({
 const file = (id: string, name: string, parentId: string | null = null, type = 'FILE', content: string | null = 'code') => ({ id, name, parentId, type, content });
 
 describe('workspace file boundaries', () => {
+  it('carries the explicit binary encoding through sync without guessing from text or filename', () => {
+    const item = file('model', 'model.txt', null, 'FILE', 'AAEC/w==');
+    expect(workspaceFiles([{ ...item, contentEncoding: 'binary-base64' }, { ...item, id: 'literal', name: 'literal.bin' }]))
+      .toEqual([
+        { path: 'model.txt', type: 'FILE', content: 'AAEC/w==', contentEncoding: 'binary-base64' },
+        { path: 'literal.bin', type: 'FILE', content: 'AAEC/w==' },
+      ]);
+  });
+
   it('serializes nested files and empty folders without losing empty contents', () => {
     expect(workspaceFiles([file('code', 'main.py', 'src', 'FILE', ''), file('src', 'src', null, 'FOLDER', null)]))
       .toEqual([{ path: 'src/main.py', type: 'FILE', content: '' }, { path: 'src', type: 'FOLDER' }]);

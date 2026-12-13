@@ -20,7 +20,25 @@ const createFileSchema = z.object({
   type: z.enum(['FILE', 'FOLDER']),
   parentId: z.string().optional().nullable(),
   content: z.string().optional().nullable(),
+  contentEncoding: z.enum(['text', 'binary-base64']).optional(),
 });
+
+const MAX_BINARY_UPLOAD_BYTES = 7 * 1024 * 1024;
+
+// Derive the byte count from the submitted content, never a client-supplied
+// count. Older clients omitted encoding and still need legacy export rules.
+function uploadMetadata(body: z.infer<typeof createFileSchema>) {
+  if (!body.contentEncoding) return {};
+  if (body.type !== 'FILE') return null;
+  const content = body.content ?? '';
+  if (body.contentEncoding === 'text') {
+    return { contentEncoding: 'text', originalByteLength: Buffer.byteLength(content, 'utf8') };
+  }
+  if (body.content == null || content.length > Math.ceil(MAX_BINARY_UPLOAD_BYTES / 3) * 4) return null;
+  const bytes = Buffer.from(content, 'base64');
+  if (bytes.length > MAX_BINARY_UPLOAD_BYTES || bytes.toString('base64') !== content) return null;
+  return { contentEncoding: 'binary-base64', originalByteLength: bytes.length };
+}
 
 const updateFileSchema = z.object({
   name: z.string()
@@ -61,16 +79,21 @@ router.get(
 );
 
 /**
- * POST /api/workspaces/:workspaceId/files
+ * POST /api/workspaces/:workspaceId/files or /files/encoded
+ * The dedicated upload path fails closed on older APIs that strip encoding.
  * Create a new file or folder in the workspace.
  */
 router.post(
-  '/',
+  ['/', '/encoded'],
   requireWorkspaceRole(['OWNER', 'EDITOR']),
   async (req: WorkspaceRequest, res: Response, next: NextFunction) => {
     try {
       const { workspaceId } = req.params;
       const body = createFileSchema.parse(req.body);
+      const metadata = uploadMetadata(body);
+      if (!metadata || (req.path === '/encoded' && !body.contentEncoding)) {
+        return res.status(400).json({ success: false, error: { message: 'Invalid file encoding or binary upload' } });
+      }
 
       // If parentId is specified, verify it exists and is a FOLDER in the same workspace
       if (body.parentId) {
@@ -117,6 +140,7 @@ router.post(
           type: body.type,
           parentId: body.parentId || null,
           content: body.type === 'FILE' ? (body.content || '') : null,
+          ...metadata,
         },
       });
       broadcastWorkspaceFilesChanged(workspaceId);
@@ -169,6 +193,12 @@ router.patch(
         return res.status(400).json({
           success: false,
           error: { message: 'Cannot set content on a folder' },
+        });
+      }
+      if (body.content !== undefined && item.contentEncoding === 'binary-base64') {
+        return res.status(409).json({
+          success: false,
+          error: { message: 'Binary files are read-only. Rename the file or download it to edit its bytes.' },
         });
       }
 

@@ -1,10 +1,27 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import path from 'path';
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), {
+    name: 'check-vercel-endpoints',
+    apply: 'build',
+    config(_config, { mode }) {
+      if (process.env.VERCEL !== '1') return;
+      const env = loadEnv(mode, __dirname, 'VITE_');
+      // The Vercel rewrite covers HTTP only. Socket.IO needs a separate origin.
+      for (const key of ['VITE_WS_URL', 'VITE_API_URL']) {
+        const value = env[key]?.trim();
+        if (key === 'VITE_API_URL' && (!value || value === '/api')) continue;
+        if (!value || !URL.canParse(value) || !['https:', 'wss:'].includes(new URL(value).protocol)
+          || (key === 'VITE_API_URL' && !value.startsWith('https:'))
+          || ['localhost', '127.0.0.1', '[::1]'].includes(new URL(value).hostname)) {
+          throw new Error(`Set ${key} to a public HTTPS endpoint in the Vercel project before building.`);
+        }
+      }
+    },
+  }],
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),

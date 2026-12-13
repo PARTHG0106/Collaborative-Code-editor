@@ -51,7 +51,7 @@ def update(root, item, expected):
             os.close(parent)
             parent = child
         name = parts[-1]
-        desired = item.get('content', '').encode('utf-8')
+        desired = safe['content_bytes'](item)
         try: original = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         except FileNotFoundError: pass
         if original is not None:
@@ -137,6 +137,10 @@ type RuntimeOptions = {
 };
 
 const localRuntimes = new Map<string, LocalWorkspaceRuntime>();
+// Compare the exact bytes on disk, including when text resembles Base64.
+function mirrorHash(file: RuntimeFile): string {
+  return createHash('sha256').update(file.content ?? '', file.contentEncoding === 'binary-base64' ? 'base64' : 'utf8').digest('hex');
+}
 let allocationQueue: Promise<unknown> = Promise.resolve();
 
 function validId(value: unknown, kind: string): string {
@@ -420,20 +424,20 @@ export class LocalWorkspaceRuntime extends EventEmitter implements WorkspaceRunt
       if (item.type === 'FILE' && typeof item.content !== 'string') throw new Error('Invalid file content.');
       bytes += Buffer.byteLength(item.content || '');
       if (bytes > 20 * 1024 * 1024) throw new Error('Workspace synchronization exceeds 20 MiB.');
-      return { path: filePath, type: item.type as RuntimeFile['type'], content: item.content || '' };
+      return { path: filePath, type: item.type as RuntimeFile['type'], content: item.content || '', contentEncoding: item.contentEncoding };
     });
     return files;
   }
   private mirrorFiles(raw: unknown, sync = false): Promise<unknown> {
     const files = this.validateFiles(raw);
     const work = this.fileQueue.catch(() => {}).then(async () => {
-      const changed = files.filter(file => file.type === 'FOLDER' || !sync || this.editorHashes.get(file.path) !== createHash('sha256').update(file.content || '').digest('hex'));
+      const changed = files.filter(file => file.type === 'FOLDER' || !sync || this.editorHashes.get(file.path) !== mirrorHash(file));
       if (!changed.length) return { count: 0 };
       const expected = Object.fromEntries(changed.filter(file => file.type === 'FILE').map(file => [file.path, this.editorHashes.get(file.path) ?? null]));
       const output = await this.tool('/usr/bin/python3', ['-I', '-c', LOCAL_MIRROR_SCRIPT, this.workspaceDirectory], JSON.stringify({ files: changed, expected }));
       const reply = JSON.parse(output) as { ok?: boolean; backups?: unknown; backupCount?: number };
       if (!reply.ok) throw new Error('Workspace file synchronization failed.');
-      for (const file of changed) if (file.type === 'FILE') this.editorHashes.set(file.path, createHash('sha256').update(file.content || '').digest('hex'));
+      for (const file of changed) if (file.type === 'FILE') this.editorHashes.set(file.path, mirrorHash(file));
       if (Array.isArray(reply.backups)) for (const backup of reply.backups) {
         if (typeof backup === 'string' && this.notices.length < 40) this.notices.push(`\r\n[Preserved terminal changes at ${this.workspaceDirectory}/${relativePath(backup, 2048)} before updating the editor file.]\r\n`);
       }

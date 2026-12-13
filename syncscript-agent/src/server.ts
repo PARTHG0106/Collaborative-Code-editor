@@ -36,7 +36,7 @@ function allowedOrigins(): Set<string> {
 
 export class AgentServer {
   private wss: WebSocketServer | null = null;
-  private executor = new ProcessExecutor();
+  private executors = new Set<ProcessExecutor>();
   private config: AgentConfig;
   private origins = allowedOrigins();
 
@@ -70,6 +70,8 @@ export class AgentServer {
 
     this.wss.on('connection', (ws: WebSocket) => {
       console.log('🔌 Browser IDE connected');
+      const executor = new ProcessExecutor();
+      this.executors.add(executor);
 
       ws.on('message', async (raw: Buffer) => {
         let msg: any;
@@ -83,6 +85,7 @@ export class AgentServer {
           case 'handshake':
             ws.send(JSON.stringify({
               type: 'handshake-ack',
+              executionIds: true,
               runtimes: this.config.runtimes.map(r => r.language),
               platform: process.platform,
               version: '1.0.0',
@@ -91,33 +94,39 @@ export class AgentServer {
             break;
 
           case 'execute': {
+            const executionId = typeof msg.executionId === 'string' && msg.executionId.length <= 100 ? msg.executionId : null;
             const lang = msg.language as string;
             const code = msg.code as string;
             const supported = this.config.runtimes.some(r => r.language === lang);
 
+            if (!executionId) {
+              ws.send(JSON.stringify({ type: 'stderr', data: 'Invalid execution ID\n' }));
+              return;
+            }
             if (!supported) {
               ws.send(JSON.stringify({
                 type: 'stderr',
+                executionId,
                 data: `Language "${lang}" is not installed on this machine\n`,
               }));
-              ws.send(JSON.stringify({ type: 'exit', code: 1 }));
+              ws.send(JSON.stringify({ type: 'exit', executionId, code: 1 }));
               return;
             }
 
-            await this.executor.execute(lang, code, {
+            await executor.execute(lang, code, executionId, {
               onStdout: (data) => {
                 if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(JSON.stringify({ type: 'stdout', data }));
+                  ws.send(JSON.stringify({ type: 'stdout', executionId, data }));
                 }
               },
               onStderr: (data) => {
                 if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(JSON.stringify({ type: 'stderr', data }));
+                  ws.send(JSON.stringify({ type: 'stderr', executionId, data }));
                 }
               },
               onExit: (code) => {
                 if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(JSON.stringify({ type: 'exit', code }));
+                  ws.send(JSON.stringify({ type: 'exit', executionId, code }));
                 }
               },
             });
@@ -125,18 +134,19 @@ export class AgentServer {
           }
 
           case 'stdin':
-            this.executor.sendInput(msg.data);
+            if (typeof msg.executionId === 'string') executor.sendInput(msg.executionId, msg.data);
             break;
 
           case 'kill':
-            this.executor.kill();
+            if (typeof msg.executionId === 'string') executor.kill(msg.executionId);
             break;
         }
       });
 
       ws.on('close', () => {
         console.log('🔌 Browser IDE disconnected');
-        this.executor.kill();
+        executor.kill();
+        this.executors.delete(executor);
       });
 
       ws.on('error', (err) => {
@@ -150,7 +160,9 @@ export class AgentServer {
   }
 
   stop() {
-    this.executor.kill();
+    for (const executor of this.executors) executor.kill();
+    this.executors.clear();
     this.wss?.close();
+    this.wss = null;
   }
 }

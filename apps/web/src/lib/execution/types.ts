@@ -6,7 +6,8 @@ export interface RuntimeCallbacks {
   onStdout: (data: string) => void;
   onStderr: (data: string) => void;
   onRequestInput?: () => void;
-  onExit: (code: number) => void;
+  /** An interrupted connection can end the session without confirming process exit. */
+  onExit: (code: number, status?: 'unconfirmed') => void;
 }
 
 export interface ExecutionCapability {

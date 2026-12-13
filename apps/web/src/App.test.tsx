@@ -71,6 +71,17 @@ describe('Frontend App Component & Auth Flows', () => {
     });
   });
 
+  it('focuses a recovery heading for a broken link and updates the title on return', async () => {
+    window.history.replaceState({}, '', '/broken/link');
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: 'Page not found' })).toHaveFocus();
+    expect(document.title).toBe('Page not found · SyncScript');
+    expect(screen.getByRole('link', { name: 'Open workspaces' })).toHaveAttribute('href', '/dashboard');
+    fireEvent.click(screen.getByRole('link', { name: 'Go home' }));
+    await waitFor(() => expect(document.title).toBe('Collaborative code editor · SyncScript'));
+    expect(screen.queryByRole('heading', { name: 'Page not found' })).toBeNull();
+  });
+
   it('renders landing page with title and loader initially', async () => {
     // Return a pending promise for health check to keep it in loading state
     mockedAxios.get.mockImplementationOnce((url: string) => {
@@ -149,6 +160,7 @@ describe('Frontend App Component & Auth Flows', () => {
 
     // Verify Login page is rendered
     expect(screen.getByRole('heading', { name: 'Welcome back', level: 1 })).toBeInTheDocument();
+    expect(document.title).toBe('Sign in · SyncScript');
     expect(screen.getByPlaceholderText('you@example.com')).toBeInTheDocument();
 
     // Click Sign Up footer redirect
@@ -161,5 +173,6 @@ describe('Frontend App Component & Auth Flows', () => {
     // slow, which is what made this test flaky before.
     expect(await screen.findByRole('heading', { name: 'Create an account', level: 1 }, { timeout: 15000 })).toBeInTheDocument();
     expect(screen.getByRole('textbox', { name: 'Full Name' })).toBeInTheDocument();
+    expect(document.title).toBe('Create an account · SyncScript');
   });
 });

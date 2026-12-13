@@ -60,6 +60,17 @@ describe('useWorkspaceSocket', () => {
 
   afterEach(() => { vi.useRealTimers(); });
 
+  it('reconnects only after an announced server restart on an explicit server disconnect', async () => {
+    await act(async () => { renderHook(() => useWorkspaceSocket('workspace-a')); });
+    act(() => { sockets[0].receive('disconnect', 'io server disconnect'); });
+    expect(sockets[0].connect).not.toHaveBeenCalled();
+    act(() => {
+      sockets[0].receive('server_draining', { reconnect: true });
+      sockets[0].receive('disconnect', 'io server disconnect');
+    });
+    expect(sockets[0].connect).toHaveBeenCalledOnce();
+  });
+
   it('retains live messages received while history loads, without duplicates', async () => {
     const loading = deferred();
     apiClient.get.mockReturnValueOnce(loading.promise);

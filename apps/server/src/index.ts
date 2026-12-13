@@ -3,8 +3,9 @@ import pg from 'pg';
 import { createApp } from './app.js';
 import { config, validateConfig } from './config/index.js';
 import prisma from './lib/prisma.js';
-import { initSocketServer } from './socket.js';
+import { drainSocketServer, initSocketServer, unsavedRevisions } from './socket.js';
 import { registerConfiguredGpuWorker } from './execution/gpuWorkerRegistry.js';
+import { withStartupRetries } from './lib/startupRetry.js';
 
 /**
  * Process-level error guards.
@@ -52,47 +53,41 @@ async function main(): Promise<void> {
     // CHECKPOINT 2: Raw pg connection to Supabase
     // ──────────────────────────────────────────
     console.info('🔍 [CHECKPOINT 2] Testing raw pg connection to Supabase...');
-    try {
+    await withStartupRetries(async () => {
       const testPool = new pg.Pool({
         connectionString: config.databaseUrl,
         ...(config.databaseSsl ? { ssl: { rejectUnauthorized: false } } : {}),
         max: 1,
         connectionTimeoutMillis: 10000,
       });
-      const client = await testPool.connect();
-      const result = await client.query('SELECT NOW() AS now, current_database() AS db, current_schema() AS schema');
-      console.info('✅ [CHECKPOINT 2] Supabase raw pg works!');
-      console.info(`   DB: ${result.rows[0].db}, Schema: ${result.rows[0].schema}, Time: ${result.rows[0].now}`);
-      client.release();
-      await testPool.end();
-    } catch (pgErr: any) {
-      console.error('❌ [CHECKPOINT 2] Raw pg connection FAILED:', pgErr.message);
-      console.error('   Full error:', pgErr);
-      throw pgErr;
-    }
+      try {
+        const client = await testPool.connect();
+        try {
+          const result = await client.query('SELECT NOW() AS now, current_database() AS db, current_schema() AS schema');
+          console.info('✅ [CHECKPOINT 2] Supabase raw pg works!');
+          console.info(`   DB: ${result.rows[0].db}, Schema: ${result.rows[0].schema}, Time: ${result.rows[0].now}`);
+        } finally {
+          client.release();
+        }
+      } finally {
+        await testPool.end();
+      }
+    });
 
     // ──────────────────────────────────────────
     // CHECKPOINT 3: Prisma $connect
     // ──────────────────────────────────────────
-    console.info('🔍 [CHECKPOINT 3] Testing Prisma $connect...');
-    await prisma.$connect();
+    console.info('🔍 [CHECKPOINT 3] Initializing Prisma adapter...');
+    await withStartupRetries(() => prisma.$connect());
     console.info('✅ [CHECKPOINT 3] Prisma $connect works!');
-    await registerConfiguredGpuWorker(config.gpuWorkerUrl);
 
     // ──────────────────────────────────────────
     // CHECKPOINT 4: Prisma query (SELECT 1)
     // ──────────────────────────────────────────
     console.info('🔍 [CHECKPOINT 4] Testing Prisma $queryRaw...');
-    try {
-      const queryResult = await prisma.$queryRaw`SELECT 1 AS ok`;
-      console.info('✅ [CHECKPOINT 4] Prisma $queryRaw works!', queryResult);
-    } catch (queryErr: any) {
-      console.error('❌ [CHECKPOINT 4] Prisma $queryRaw FAILED:', queryErr.message);
-      console.error('   Error name:', queryErr.name);
-      console.error('   Error code:', queryErr.code);
-      console.error('   Full error:', JSON.stringify(queryErr, null, 2));
-      // Don't throw — continue to see if model queries work
-    }
+    const queryResult = await withStartupRetries(() => prisma.$queryRaw`SELECT 1 AS ok`);
+    console.info('✅ [CHECKPOINT 4] Prisma $queryRaw works!', queryResult);
+    await registerConfiguredGpuWorker(config.gpuWorkerUrl);
 
     // ──────────────────────────────────────────
     // CHECKPOINT 5: Prisma model query (users table)
@@ -121,7 +116,7 @@ async function main(): Promise<void> {
     // ──────────────────────────────────────────
     console.info('🔍 [CHECKPOINT 7] Initializing HTTP server + Socket.IO...');
     const server = createServer(app);
-    initSocketServer(server);
+    const io = initSocketServer(server);
     console.info('✅ [CHECKPOINT 7] Socket.IO initialized!');
 
     // An HTTP server with no 'error' listener throws, which would take the
@@ -147,19 +142,42 @@ async function main(): Promise<void> {
     });
 
     // Graceful shutdown
+    let shuttingDown: Promise<void> | undefined;
     const shutdown = async (signal: string) => {
-      console.info(`\n${signal} received. Shutting down gracefully...`);
-      server.close(async () => {
-        await prisma.$disconnect();
-        console.info('👋 Server shut down');
-        process.exit(0);
-      });
-
-      // Force shutdown after 10 seconds
-      setTimeout(() => {
-        console.error('Forced shutdown after timeout');
-        process.exit(1);
-      }, 10000);
+      if (shuttingDown) return shuttingDown;
+      shuttingDown = (async () => {
+        console.info(`\n${signal} received. Shutting down gracefully...`);
+        const forceExit = setTimeout(() => {
+          const pending = unsavedRevisions();
+          console.error('Forced shutdown after timeout. Unsaved revisions:', JSON.stringify(pending));
+          process.exit(1);
+        }, 10_000);
+        try {
+          // Stop admitting new HTTP and WebSocket upgrade requests immediately.
+          // The existing Socket.IO transports remain open until their accepted
+          // edits have been flushed by drainSocketServer.
+          const httpClosed = new Promise<void>((resolve, reject) => {
+            server.close(error => error ? reject(error) : resolve());
+          });
+          await drainSocketServer(io);
+          await httpClosed;
+          await prisma.$disconnect();
+          const unsaved = unsavedRevisions();
+          if (unsaved.length > 0) {
+            console.error('Shutdown completed with unsaved file revisions:', JSON.stringify(unsaved));
+            process.exit(1);
+          }
+          console.info('👋 Server shut down');
+          process.exit(0);
+        } catch (error) {
+          console.error('Graceful shutdown failed:', error instanceof Error ? error.message : 'Unknown error');
+          await prisma.$disconnect().catch(() => undefined);
+          process.exit(1);
+        } finally {
+          clearTimeout(forceExit);
+        }
+      })();
+      return shuttingDown;
     };
 
     process.on('SIGTERM', () => shutdown('SIGTERM'));

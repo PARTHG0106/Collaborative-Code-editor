@@ -4,10 +4,18 @@ Every component is resolved relative to an already-open directory descriptor.
 An editor running a concurrent shell therefore cannot swap an ancestor for a
 symlink between checking its name and opening the destination.
 """
+import base64
 import json
 import os
 import stat
 import sys
+
+
+def content_bytes(item):
+    content = item.get("content", "")
+    if item.get("contentEncoding") == "binary-base64":
+        return base64.b64decode(content, validate=True)
+    return content.encode("utf-8")
 
 
 def parts_for(name):
@@ -39,6 +47,7 @@ def apply(root, files, preserve, identity=None):
                     os.close(parent_fd)
                     parent_fd = next_fd
                 if not is_folder:
+                    data = content_bytes(item)
                     # Do not truncate until the opened inode is verified. A
                     # FIFO must not block the broker, and hard links must not
                     # let it overwrite another name for a privileged file.
@@ -57,7 +66,7 @@ def apply(root, files, preserve, identity=None):
                         if identity is not None:
                             os.fchown(destination.fileno(), *identity)
                         os.ftruncate(destination.fileno(), 0)
-                        destination.write(item.get("content", "").encode("utf-8"))
+                        destination.write(data)
             finally:
                 os.close(parent_fd)
     finally:

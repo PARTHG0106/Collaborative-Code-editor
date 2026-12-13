@@ -115,7 +115,7 @@ export class WorkspaceRuntime {
       const content = file.type === 'FILE' ? file.content : '';
       bytes += Buffer.byteLength(content);
       if (bytes > 20 * 1024 * 1024) throw new Error('Workspace sync exceeds 20 MiB');
-      return { path: name, type: file.type, content };
+      return { path: name, type: file.type, content, contentEncoding: file.contentEncoding };
     });
     const operation = this.fileQueue.catch(() => {}).then(async () => {
       await this.prepareRoot();

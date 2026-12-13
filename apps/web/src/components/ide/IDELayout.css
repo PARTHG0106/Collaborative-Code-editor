@@ -850,6 +850,19 @@
   background: var(--ide-hover);
 }
 
+.ide-btn[data-action="stop"] {
+  background: #b91c1c;
+  border-color: #b91c1c;
+  color: white;
+}
+.ide-btn[data-action="stop"]:hover { background: #991b1b; }
+.ide-btn[data-action="stop"]:active { background: #7f1d1d; }
+.ide-btn[data-action="stop"]:focus-visible,
+.ide-activity-btn:focus-visible {
+  outline: 2px solid var(--ide-text);
+  outline-offset: 2px;
+}
+
 .ide-btn.primary {
   background: var(--ide-accent);
   color: #fff;

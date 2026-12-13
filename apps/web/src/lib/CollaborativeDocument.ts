@@ -21,20 +21,27 @@ export class CollaborativeDocument {
   serverContent = '';
   version = 0;
   persistedVersion = 0;
+  failedSaveVersion: number | null = null;
   initialized = false;
   ready = false;
   recoveries: { id: number; content: string }[] = [];
   private nextRecoveryId = 0;
   private lastAuthoredContent: string | null = null;
-  pending: { operation: TextOperation; editId: string; sent: boolean }[] = [];
+  pending: { operation: TextOperation; editId: string; sent: boolean; restoreVersion?: number }[] = [];
 
   constructor(content: string) {
     this.content = content;
   }
 
   get status(): 'saved' | 'saving' | 'unsaved' {
+    if (this.failedSaveVersion !== null) return 'unsaved';
     if (this.pending.length) return this.ready ? 'saving' : 'unsaved';
     return this.persistedVersion >= this.version ? 'saved' : 'saving';
+  }
+
+  confirmSave(version: number) {
+    this.persistedVersion = Math.max(this.persistedVersion, version);
+    if (this.failedSaveVersion !== null && version >= this.failedSaveVersion) this.failedSaveVersion = null;
   }
 
   preserveRecovery(content = this.content) {
@@ -73,6 +80,8 @@ export class CollaborativeDocument {
     this.serverContent = init.content;
     this.version = init.version;
     this.persistedVersion = init.persistedVersion ?? init.version;
+    // A fresh initialization re-establishes the server's revision history.
+    if (this.persistedVersion >= this.version) this.failedSaveVersion = null;
     this.content = this.pending.reduce((text, pending) => applyOperation(text, pending.operation), init.content);
     if (!this.pending.length) this.lastAuthoredContent = null;
     for (const pending of this.pending) pending.sent = false;
@@ -80,7 +89,7 @@ export class CollaborativeDocument {
     this.ready = true;
   }
 
-  change(content: string, editId: string, edits?: TextEdit[]) {
+  change(content: string, editId: string, edits?: TextEdit[], restoreVersion?: number) {
     if (!this.ready || content === this.content) return;
     let start = 0;
     while (start < this.content.length && start < content.length && this.content[start] === content[start]) start++;
@@ -89,7 +98,7 @@ export class CollaborativeDocument {
     while (end > start && newEnd > start && this.content[end - 1] === content[newEnd - 1]) { end--; newEnd--; }
     const operation = operationFromSplices(this.content.length, edits ?? [{ offset: start, length: end - start, text: content.slice(start, newEnd) }]);
     if (applyOperation(this.content, operation) !== content) throw new Error('Editor changes do not match its current document');
-    this.pending.push({ operation, editId, sent: false });
+    this.pending.push({ operation, editId, sent: false, restoreVersion });
     this.content = content;
     this.lastAuthoredContent = content;
   }
@@ -98,7 +107,10 @@ export class CollaborativeDocument {
     const first = this.pending[0];
     if (!this.ready || !first || first.sent) return null;
     first.sent = true;
-    return { baseVersion: this.version, operation: first.operation, editId: first.editId };
+    return {
+      baseVersion: this.version, operation: first.operation, editId: first.editId,
+      ...(first.restoreVersion !== undefined && { restoreVersion: first.restoreVersion }),
+    };
   }
 
   receive(event: DocumentOperation) {

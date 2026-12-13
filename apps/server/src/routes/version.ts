@@ -3,7 +3,7 @@ import { Router } from 'express';
 import { prisma } from '../lib/prisma.js';
 import { requireAuth } from '../middleware/auth.js';
 import { requireWorkspaceRole, WorkspaceRequest } from '../middleware/workspace.js';
-import { getActiveFileContent, replaceFileContent } from '../socket.js';
+import { getActiveFileContent, replaceFileContent, restoreRevision } from '../socket.js';
 
 const router = Router({ mergeParams: true });
 
@@ -12,9 +12,16 @@ router.use(requireAuth);
 router.use(requireWorkspaceRole(['OWNER', 'EDITOR', 'VIEWER']));
 router.use(async (req: WorkspaceRequest, res: Response, next: NextFunction) => {
   try {
-    const file = await prisma.fileSystemItem.findUnique({ where: { id: req.params.fileId } });
+    const file = await prisma.fileSystemItem.findUnique({
+      where: { id: req.params.fileId },
+      select: { type: true, workspaceId: true, contentEncoding: true },
+    });
     if (!file || file.type !== 'FILE' || file.workspaceId !== req.params.workspaceId) {
       res.status(404).json({ success: false, error: { message: 'File not found' } });
+      return;
+    }
+    if (file.contentEncoding === 'binary-base64') {
+      res.status(409).json({ success: false, error: { message: 'Snapshots are unavailable for read-only binary files.' } });
       return;
     }
     next();
@@ -100,9 +107,17 @@ router.get('/:versionId', async (req: WorkspaceRequest, res: Response, next: Nex
       return;
     }
 
+    const current = await prisma.fileSystemItem.findUnique({
+      where: { id: fileId }, select: { content: true },
+    });
+    if (!current) {
+      res.status(404).json({ success: false, error: { message: 'File not found' } });
+      return;
+    }
     res.json({
       success: true,
-      data: version
+      data: version,
+      currentRevision: restoreRevision(fileId, current.content ?? ''),
     });
   } catch (error) {
     next(error);
@@ -191,8 +206,12 @@ router.post('/:versionId/restore', requireWorkspaceRole(['OWNER', 'EDITOR']), as
       return;
     }
 
-    // Update main file content
-    const updatedFile = await replaceFileContent(fileId, req.params.workspaceId, versionItem.content, req.user!.id);
+    const expectedRevision = req.body?.currentRevision;
+    if (typeof expectedRevision !== 'string' || !expectedRevision) {
+      res.status(428).json({ success: false, error: { message: 'Preview this snapshot and supply its currentRevision before restoring.' } });
+      return;
+    }
+    const updatedFile = await replaceFileContent(fileId, req.params.workspaceId, versionItem.content, req.user!.id, expectedRevision);
 
     res.json({
       success: true,

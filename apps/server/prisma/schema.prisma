@@ -108,6 +108,8 @@ model FileSystemItem {
   type        FileSystemItemType
   content     String?            // Null for folders, text for files
   contentKey  String?            @map("content_key") // Optional immutable D1 blob; content is inline when null
+  contentEncoding String?        @map("content_encoding") // Null for folders and legacy records
+  originalByteLength Int?        @map("original_byte_length")
   parentId    String?            @map("parent_id")
   parent      FileSystemItem?    @relation("FolderHierarchy", fields: [parentId], references: [id], onDelete: Cascade)
   children    FileSystemItem[]   @relation("FolderHierarchy")

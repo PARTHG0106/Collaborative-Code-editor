@@ -73,6 +73,17 @@ test('terminal supports input, resize, safe home and process closure', async () 
   }, { ptySpawn(command, args, options) { assert.equal(command, '/bin/bash'); assert.equal(options.env.HOME, options.cwd); assert.equal(options.cols, 120); return fake; } });
 });
 
+test('sync writes the exact original bytes only for explicitly encoded files', { skip: !linux }, async () => {
+  await fixture(async ({ root, runtime }) => {
+    await runtime.request('sync', { files: [
+      { path: 'model.txt', type: 'FILE', content: 'AAEC/w==', contentEncoding: 'binary-base64' },
+      { path: 'literal.bin', type: 'FILE', content: 'AAEC/w==' },
+    ] });
+    assert.deepEqual(await fs.readFile(path.join(root, 'model.txt')), Buffer.from([0, 1, 2, 255]));
+    assert.equal(await fs.readFile(path.join(root, 'literal.bin'), 'utf8'), 'AAEC/w==');
+  });
+});
+
 test('sync preserves terminal-created files and optionally keeps newer local content', { skip: !linux }, async () => {
   await fixture(async ({ root, runtime }) => {
     await runtime.request('sync', { files: [{ path: 'src', type: 'FOLDER' }, { path: 'src/main.py', type: 'FILE', content: 'initial' }] });
